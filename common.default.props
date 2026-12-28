@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Import this BEFORE Microsoft.Cpp.Default.props -->
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <!-- The Python package and the tests look for build\<x86|x64|ARM64>\<Configuration>\ -->
+    <ArchDir Condition="'$(Platform)'=='Win32'">x86</ArchDir>
+    <ArchDir Condition="'$(Platform)'!='Win32'">$(Platform)</ArchDir>
+    <OutDir>$(MSBuildThisFileDirectory)build\$(ArchDir)\$(Configuration)\</OutDir>
+    <IntDir>$(MSBuildThisFileDirectory)build\obj\$(ArchDir)\$(Configuration)\$(ProjectName)\</IntDir>
+  </PropertyGroup>
+</Project>

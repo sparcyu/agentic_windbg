@@ -1,0 +1,117 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.3.32929.385
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Solution Items", "Solution Items", "{5B0E7C52-3F0A-4C1D-8E6B-2D94A1F7C301}"
+	ProjectSection(SolutionItems) = preProject
+		.gitignore = .gitignore
+		build.ps1 = build.ps1
+		common.cpp.props = common.cpp.props
+		common.default.props = common.default.props
+		LICENSE = LICENSE
+		pyproject.toml = pyproject.toml
+		README.md = README.md
+	EndProjectSection
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "DbgHost", "DbgHost\DbgHost.vcxproj", "{6A2F3C1E-7B4D-4E8A-9C21-5D0B8E7F4A13}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "TestApp", "TestApp\TestApp.vcxproj", "{3D9E5B27-1C6F-4A8B-B0E2-7F41C9A6D852}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "ExcelOpenTest", "ExcelOpenTest\ExcelOpenTest.vcxproj", "{A27C4E10-58B3-4F6D-9D1A-6E0B93C2F574}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "awdbg", "awdbg", "{5B0E7C52-3F0A-4C1D-8E6B-2D94A1F7C307}"
+	ProjectSection(SolutionItems) = preProject
+		awdbg\__init__.py = awdbg\__init__.py
+		awdbg\__main__.py = awdbg\__main__.py
+		awdbg\cli.py = awdbg\cli.py
+		awdbg\core.py = awdbg\core.py
+		awdbg\daemon.py = awdbg\daemon.py
+		awdbg\host.py = awdbg\host.py
+		awdbg\mcp_server.py = awdbg\mcp_server.py
+		awdbg\winutil.py = awdbg\winutil.py
+	EndProjectSection
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{5B0E7C52-3F0A-4C1D-8E6B-2D94A1F7C303}"
+	ProjectSection(SolutionItems) = preProject
+		tests\conftest.py = tests\conftest.py
+		tests\test_excel_open.py = tests\test_excel_open.py
+		tests\test_integration.py = tests\test_integration.py
+		tests\test_shaping.py = tests\test_shaping.py
+		tests\test_ui.py = tests\test_ui.py
+		tests\test_x86.py = tests\test_x86.py
+	EndProjectSection
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "data", "data", "{5B0E7C52-3F0A-4C1D-8E6B-2D94A1F7C304}"
+	ProjectSection(SolutionItems) = preProject
+		tests\data\awdbg_example.xlsx = tests\data\awdbg_example.xlsx
+	EndProjectSection
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "third_party", "third_party", "{5B0E7C52-3F0A-4C1D-8E6B-2D94A1F7C305}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "nlohmann", "nlohmann", "{5B0E7C52-3F0A-4C1D-8E6B-2D94A1F7C306}"
+	ProjectSection(SolutionItems) = preProject
+		third_party\nlohmann\json.hpp = third_party\nlohmann\json.hpp
+		third_party\nlohmann\LICENSE.MIT = third_party\nlohmann\LICENSE.MIT
+	EndProjectSection
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|ARM64 = Debug|ARM64
+		Debug|x64 = Debug|x64
+		Debug|x86 = Debug|x86
+		Release|ARM64 = Release|ARM64
+		Release|x64 = Release|x64
+		Release|x86 = Release|x86
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{6A2F3C1E-7B4D-4E8A-9C21-5D0B8E7F4A13}.Debug|ARM64.ActiveCfg = Debug|ARM64
+		{6A2F3C1E-7B4D-4E8A-9C21-5D0B8E7F4A13}.Debug|ARM64.Build.0 = Debug|ARM64
+		{6A2F3C1E-7B4D-4E8A-9C21-5D0B8E7F4A13}.Debug|x64.ActiveCfg = Debug|x64
+		{6A2F3C1E-7B4D-4E8A-9C21-5D0B8E7F4A13}.Debug|x64.Build.0 = Debug|x64
+		{6A2F3C1E-7B4D-4E8A-9C21-5D0B8E7F4A13}.Debug|x86.ActiveCfg = Debug|Win32
+		{6A2F3C1E-7B4D-4E8A-9C21-5D0B8E7F4A13}.Debug|x86.Build.0 = Debug|Win32
+		{6A2F3C1E-7B4D-4E8A-9C21-5D0B8E7F4A13}.Release|ARM64.ActiveCfg = Release|ARM64
+		{6A2F3C1E-7B4D-4E8A-9C21-5D0B8E7F4A13}.Release|ARM64.Build.0 = Release|ARM64
+		{6A2F3C1E-7B4D-4E8A-9C21-5D0B8E7F4A13}.Release|x64.ActiveCfg = Release|x64
+		{6A2F3C1E-7B4D-4E8A-9C21-5D0B8E7F4A13}.Release|x64.Build.0 = Release|x64
+		{6A2F3C1E-7B4D-4E8A-9C21-5D0B8E7F4A13}.Release|x86.ActiveCfg = Release|Win32
+		{6A2F3C1E-7B4D-4E8A-9C21-5D0B8E7F4A13}.Release|x86.Build.0 = Release|Win32
+		{3D9E5B27-1C6F-4A8B-B0E2-7F41C9A6D852}.Debug|ARM64.ActiveCfg = Debug|ARM64
+		{3D9E5B27-1C6F-4A8B-B0E2-7F41C9A6D852}.Debug|ARM64.Build.0 = Debug|ARM64
+		{3D9E5B27-1C6F-4A8B-B0E2-7F41C9A6D852}.Debug|x64.ActiveCfg = Debug|x64
+		{3D9E5B27-1C6F-4A8B-B0E2-7F41C9A6D852}.Debug|x64.Build.0 = Debug|x64
+		{3D9E5B27-1C6F-4A8B-B0E2-7F41C9A6D852}.Debug|x86.ActiveCfg = Debug|Win32
+		{3D9E5B27-1C6F-4A8B-B0E2-7F41C9A6D852}.Debug|x86.Build.0 = Debug|Win32
+		{3D9E5B27-1C6F-4A8B-B0E2-7F41C9A6D852}.Release|ARM64.ActiveCfg = Release|ARM64
+		{3D9E5B27-1C6F-4A8B-B0E2-7F41C9A6D852}.Release|ARM64.Build.0 = Release|ARM64
+		{3D9E5B27-1C6F-4A8B-B0E2-7F41C9A6D852}.Release|x64.ActiveCfg = Release|x64
+		{3D9E5B27-1C6F-4A8B-B0E2-7F41C9A6D852}.Release|x64.Build.0 = Release|x64
+		{3D9E5B27-1C6F-4A8B-B0E2-7F41C9A6D852}.Release|x86.ActiveCfg = Release|Win32
+		{3D9E5B27-1C6F-4A8B-B0E2-7F41C9A6D852}.Release|x86.Build.0 = Release|Win32
+		{A27C4E10-58B3-4F6D-9D1A-6E0B93C2F574}.Debug|ARM64.ActiveCfg = Debug|ARM64
+		{A27C4E10-58B3-4F6D-9D1A-6E0B93C2F574}.Debug|ARM64.Build.0 = Debug|ARM64
+		{A27C4E10-58B3-4F6D-9D1A-6E0B93C2F574}.Debug|x64.ActiveCfg = Debug|x64
+		{A27C4E10-58B3-4F6D-9D1A-6E0B93C2F574}.Debug|x64.Build.0 = Debug|x64
+		{A27C4E10-58B3-4F6D-9D1A-6E0B93C2F574}.Debug|x86.ActiveCfg = Debug|Win32
+		{A27C4E10-58B3-4F6D-9D1A-6E0B93C2F574}.Debug|x86.Build.0 = Debug|Win32
+		{A27C4E10-58B3-4F6D-9D1A-6E0B93C2F574}.Release|ARM64.ActiveCfg = Release|ARM64
+		{A27C4E10-58B3-4F6D-9D1A-6E0B93C2F574}.Release|ARM64.Build.0 = Release|ARM64
+		{A27C4E10-58B3-4F6D-9D1A-6E0B93C2F574}.Release|x64.ActiveCfg = Release|x64
+		{A27C4E10-58B3-4F6D-9D1A-6E0B93C2F574}.Release|x64.Build.0 = Release|x64
+		{A27C4E10-58B3-4F6D-9D1A-6E0B93C2F574}.Release|x86.ActiveCfg = Release|Win32
+		{A27C4E10-58B3-4F6D-9D1A-6E0B93C2F574}.Release|x86.Build.0 = Release|Win32
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{3D9E5B27-1C6F-4A8B-B0E2-7F41C9A6D852} = {5B0E7C52-3F0A-4C1D-8E6B-2D94A1F7C303}
+		{A27C4E10-58B3-4F6D-9D1A-6E0B93C2F574} = {5B0E7C52-3F0A-4C1D-8E6B-2D94A1F7C303}
+		{5B0E7C52-3F0A-4C1D-8E6B-2D94A1F7C304} = {5B0E7C52-3F0A-4C1D-8E6B-2D94A1F7C303}
+		{5B0E7C52-3F0A-4C1D-8E6B-2D94A1F7C306} = {5B0E7C52-3F0A-4C1D-8E6B-2D94A1F7C305}
+	EndGlobalSection
+	GlobalSection(ExtensibilityGlobals) = postSolution
+		SolutionGuid = {E3C1B7A4-6D52-4F08-9B3E-71A0C8D4F265}
+	EndGlobalSection
+EndGlobal
