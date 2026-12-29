@@ -135,7 +135,8 @@ private:
     json events_result(const json& p);                               // any thread
     void respond(const json& id, const json& result);                // any thread
     void respond_error(const json& id, const std::string& code, const std::string& message,
-                       HRESULT hr = S_OK, const std::string& engine_output = std::string());
+                       HRESULT hr = S_OK, const std::string& engine_output = std::string(),
+                       const json& data = json());
 
     // state helpers (engine thread)
     bool is_running();
@@ -153,7 +154,7 @@ private:
     ULONG resolve_thread(const json& p, bool* specified);
     uint64_t current_ip();
     json bp_info(IDebugBreakpoint2* bp);
-    void end_session(const std::string& action);
+    json end_session(const std::string& requested, bool closing);
     bool finish_if_exiting(HandlerResult& h);
 
     // handlers
@@ -217,7 +218,7 @@ private:
     std::atomic<int64_t> exec_deadline_{0};
     std::atomic<bool> exec_timed_out_{false};
     std::atomic<ULONG> target_pid_{0};
-    std::unique_ptr<UiaService> uia_;  // UI Automation; created on first ui_* request
+    std::unique_ptr<UiaService> uia_;  // UI Automation; its threads start with the first ui_* request
 
     // engine-thread-only session state
     bool starting_ = false;

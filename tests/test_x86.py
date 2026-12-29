@@ -172,6 +172,7 @@ def test_unresolvable_deferred_bp_reports_resume_failed(core, app32_cmd):
     assert r["stop"]["reason"] == "exit_process"
 
 
+@pytest.mark.desktop
 def test_ui_automation_on_32bit_target(core, app32_cmd):
     # UI Automation must work against a 32-bit target through the x86 host.
     core.launch(app32_cmd("gui"), stop_at="none")

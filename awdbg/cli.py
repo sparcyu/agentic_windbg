@@ -3,24 +3,27 @@
 Every command prints JSON. Sessions live in a background daemon that the first command starts,
 so a sequence of separate awdbg invocations drives one debugging session:
 
-  awdbg launch C:\\app\\app.exe --stop-at app!main
+  awdbg launch --stop-at app!main C:\\app\\app.exe
   awdbg bp set app!compute --condition "@rcx == 0n3"
   awdbg go
   awdbg stack
   awdbg locals --depth 1
-  awdbg x "dv /t"
+  awdbg x --grep count "dv /t"
   awdbg end
+
+launch and x pass everything after the program or command through, so their options go first.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from typing import Any
 
-from .host import HostError
+from .host import END_ACTIONS, HostError
 
 
 def _env_pairs(items: list[str] | None) -> dict[str, str] | None:
@@ -33,6 +36,42 @@ def _env_pairs(items: list[str] | None) -> dict[str, str] | None:
             raise HostError("bad_params", f"--env expects KEY=VALUE, got '{it}'")
         out[k] = v
     return out
+
+
+def _launch_line(parts: list[str]) -> str:
+    """The command line for `launch PROGRAM ARGS...`, or for one argument holding a whole command line."""
+    if len(parts) > 1:
+        return subprocess.list2cmdline(parts)
+    one = parts[0]
+    # The shell has removed the quotes around a path with spaces; without them it reads as a program
+    # and its arguments.
+    return f'"{one}"' if " " in one and os.path.isfile(one) else one
+
+
+def _control_args(p: argparse.ArgumentParser) -> None:
+    """Options that pick one control: by properties, under a window or a process's main window."""
+    p.add_argument("--name", help="control name, e.g. a button caption")
+    p.add_argument("--type", dest="control_type", help="control type, e.g. button, edit, menuitem")
+    p.add_argument("--automation-id")
+    p.add_argument("--index", type=int, default=0, help="which match to use, from 0")
+    _window_args(p)
+
+
+def _window_args(p: argparse.ArgumentParser) -> None:
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--hwnd", help="window handle from ui-windows (hex or decimal)")
+    g.add_argument("--pid", type=int, help="use this process's main window (default: the debug target's)")
+
+
+def _ui_timeout(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--timeout", type=int, metavar="MS",
+                   help="give up after this long (default 8000, at least 500)")
+
+
+def _expiry_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--expire-after", type=float, metavar="SECONDS",
+                   help="end the session after this long without a command (default: never)")
+    p.add_argument("--expire-action", choices=END_ACTIONS, help="how to end it then (default auto)")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -53,6 +92,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hidden", action="store_true", help="hide the console window of console apps")
     p.add_argument("--children", action="store_true", help="also debug child processes")
     p.add_argument("--timeout", type=int, default=30000, metavar="MS")
+    _expiry_args(p)
 
     p = sub.add_parser("attach", help="attach to a running process")
     g = p.add_mutually_exclusive_group(required=True)
@@ -62,12 +102,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kill-on-exit", action="store_true")
     p.add_argument("--symbol-path")
     p.add_argument("--timeout", type=int, default=30000, metavar="MS")
+    _expiry_args(p)
 
     p = sub.add_parser("ps", help="list running processes")
     p.add_argument("filter", nargs="?")
     sub.add_parser("sessions", help="list open sessions")
     p = sub.add_parser("end", help="end the session (terminate launched / detach attached)")
-    p.add_argument("--action", choices=["auto", "detach", "terminate"], default="auto")
+    p.add_argument("--action", choices=END_ACTIONS, default="auto")
     sub.add_parser("status", help="state, location, last stop")
 
     p = sub.add_parser("go", help="resume and wait for the next stop")
@@ -145,34 +186,56 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pid", type=int)
     p.add_argument("--all", action="store_true", help="every process, not just the target")
     p.add_argument("--include-hidden", action="store_true")
+    _ui_timeout(p)
 
     p = sub.add_parser("ui-tree", help="dump a window's UI Automation control tree")
-    g = p.add_mutually_exclusive_group()
-    g.add_argument("--hwnd", help="window handle from ui-windows (hex or decimal)")
-    g.add_argument("--pid", type=int, help="dump this process's main window instead")
+    _window_args(p)
     p.add_argument("--max-depth", type=int, default=8)
     p.add_argument("--max-nodes", type=int, default=2000)
     p.add_argument("--raw", action="store_true", help="raw UIA view (every element)")
+    _ui_timeout(p)
 
-    p = sub.add_parser("ui-invoke", help="click/select/toggle a control")
-    p.add_argument("--name", help="control name, e.g. a button caption")
-    p.add_argument("--type", dest="control_type", help="control type, e.g. button, menuitem")
-    p.add_argument("--automation-id")
-    p.add_argument("--hwnd")
-    p.add_argument("--pid", type=int)
-    p.add_argument("--action", choices=["auto", "invoke", "select", "toggle", "focus"], default="auto")
-    p.add_argument("--index", type=int, default=0)
+    p = sub.add_parser("ui-invoke", help="click/select/toggle/expand a control",
+                       description="auto performs the first of invoke, select, toggle, expand that the control "
+                                   "accepts; it never collapses.")
+    _control_args(p)
+    p.add_argument("--action", default="auto",
+                   choices=["auto", "invoke", "select", "toggle", "expand", "collapse", "focus"])
+    _ui_timeout(p)
 
     p = sub.add_parser("ui-set-value", help="set an edit/combo box text (ValuePattern)")
     p.add_argument("text")
-    p.add_argument("--name")
-    p.add_argument("--type", dest="control_type", help="control type, e.g. edit")
-    p.add_argument("--automation-id")
-    p.add_argument("--hwnd")
-    p.add_argument("--pid", type=int)
-    p.add_argument("--index", type=int, default=0)
+    _control_args(p)
+    _ui_timeout(p)
 
-    p = sub.add_parser("x", help="run a raw WinDbg command")
+    p = sub.add_parser("ui-walk-find", help="find an element by walking the raw view, then optionally act on it",
+                       description="Reaches elements that ui-invoke cannot see, such as Office's recent-file items. "
+                                   "Matches elements whose name OR automation id is equal to the given one. Without "
+                                   "--action nothing is touched.")
+    p.add_argument("--name")
+    p.add_argument("--automation-id")
+    _window_args(p)
+    p.add_argument("--occurrence", type=int, default=0, help="which match to use, from 0")
+    p.add_argument("--max-depth", type=int, default=14)
+    p.add_argument("--max-nodes", type=int, default=6000)
+    p.add_argument("--action", default="none",
+                   choices=["none", "auto", "invoke", "select", "toggle", "expand", "collapse", "set_value"],
+                   help="default none; auto as in ui-invoke; set_value needs --text")
+    p.add_argument("--text", help="the value for --action set_value")
+    _ui_timeout(p)
+
+    p = sub.add_parser("ui-post-chars", help="type into a native Win32 edit by posting characters",
+                       description="For controls with their own window handle, such as a file dialog's name box. "
+                                   "Office's own fields ignore posted characters: use ui-set-value there. Success "
+                                   "means the characters were queued; read the control back to see the result.")
+    p.add_argument("text")
+    _control_args(p)
+    p.add_argument("--enter", action="store_true", help="press Enter afterwards")
+    _ui_timeout(p)
+
+    p = sub.add_parser("x", help="run a raw WinDbg command",
+                       description="Options go BEFORE the command: everything after its first word is passed to "
+                                   "WinDbg. Example: awdbg x --grep compute k")
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.add_argument("--timeout", type=int, default=60000, metavar="MS")
     p.add_argument("--max-chars", type=int)
@@ -200,15 +263,18 @@ def run_command(args: argparse.Namespace) -> Any:
         if not args.command_line:
             raise HostError("bad_params", "launch needs a command line")
         parts = args.command_line[1:] if args.command_line[0] == "--" else args.command_line
-        cmdline = parts[0] if len(parts) == 1 else subprocess.list2cmdline(parts)
-        return b.launch(cmdline, stop_at=args.stop_at, cwd=args.cwd, env=_env_pairs(args.env),
+        if not parts:
+            raise HostError("bad_params", "launch needs a command line")
+        return b.launch(_launch_line(parts), stop_at=args.stop_at, cwd=args.cwd, env=_env_pairs(args.env),
                         symbol_path=args.symbol_path, source_path=args.source_path,
                         console="hidden" if args.hidden else "new", child_processes=args.children or None,
-                        timeout_ms=args.timeout)
+                        timeout_ms=args.timeout, expire_after_s=args.expire_after,
+                        expire_action=args.expire_action)
     if c == "attach":
         return b.attach(pid=args.pid, name=args.name, noninvasive=args.noninvasive or None,
                         kill_on_exit=args.kill_on_exit or None, symbol_path=args.symbol_path,
-                        timeout_ms=args.timeout)
+                        timeout_ms=args.timeout, expire_after_s=args.expire_after,
+                        expire_action=args.expire_action)
     if c == "ps":
         return b.list_processes(args.filter)
     if c == "sessions":
@@ -264,18 +330,24 @@ def run_command(args: argparse.Namespace) -> Any:
         return b.call(s, "break_on_load", {"modules": args.modules or None, "clear": args.clear or None})
     if c == "ui-windows":
         return b.call(s, "ui_windows", {"pid": args.pid, "all": args.all or None,
-                                        "include_hidden": args.include_hidden or None})
-    if c == "ui-tree":
-        return b.call(s, "ui_tree", {"hwnd": args.hwnd, "pid": args.pid, "max_depth": args.max_depth,
-                                     "max_nodes": args.max_nodes, "raw": args.raw or None})
-    if c == "ui-invoke":
-        return b.call(s, "ui_invoke", {"name": args.name, "control_type": args.control_type,
-                                       "automation_id": args.automation_id, "hwnd": args.hwnd, "pid": args.pid,
-                                       "action": args.action, "index": args.index or None})
-    if c == "ui-set-value":
-        return b.call(s, "ui_set_value", {"text": args.text, "name": args.name, "control_type": args.control_type,
-                                          "automation_id": args.automation_id, "hwnd": args.hwnd, "pid": args.pid,
-                                          "index": args.index or None})
+                                        "include_hidden": args.include_hidden or None,
+                                        "timeout_ms": args.timeout})
+    if c.startswith("ui-"):
+        params = {"hwnd": args.hwnd, "pid": args.pid, "timeout_ms": args.timeout}
+        if c == "ui-tree":
+            return b.call(s, "ui_tree", {**params, "max_depth": args.max_depth, "max_nodes": args.max_nodes,
+                                         "raw": args.raw or None})
+        params |= {"name": args.name, "automation_id": args.automation_id}
+        if c == "ui-walk-find":
+            return b.call(s, "ui_walk_find", {**params, "occurrence": args.occurrence, "max_depth": args.max_depth,
+                                              "max_nodes": args.max_nodes, "action": args.action, "text": args.text})
+        params |= {"control_type": args.control_type, "index": args.index or None}
+        if c == "ui-invoke":
+            return b.call(s, "ui_invoke", {**params, "action": args.action})
+        if c == "ui-set-value":
+            return b.call(s, "ui_set_value", {**params, "text": args.text})
+        if c == "ui-post-chars":
+            return b.call(s, "ui_post_chars", {**params, "text": args.text, "enter": args.enter or None})
     if c == "x":
         cmd = " ".join(args.command[1:] if args.command[:1] == ["--"] else args.command)
         return b.call(s, "exec", {"command": cmd, "timeout_ms": args.timeout},

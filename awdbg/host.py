@@ -17,6 +17,8 @@ CREATE_NO_WINDOW = 0x08000000
 # Methods whose timeout_ms means "how long to wait for the target to stop".
 _WAIT_METHODS = {"launch", "attach", "go", "step", "run_to", "wait", "break"}
 
+END_ACTIONS = ("auto", "detach", "terminate")
+
 
 class HostError(Exception):
     """An error reported by dbghost, or a failure talking to it."""
@@ -33,6 +35,11 @@ class HostError(Exception):
             if k not in d:
                 d[k] = v
         return d
+
+
+def check_end_action(action: str, name: str = "action") -> None:
+    if action not in END_ACTIONS:
+        raise HostError("bad_params", f"{name} must be one of {', '.join(END_ACTIONS)}, not {action!r}")
 
 
 def find_host_exe(arch: str | None = None) -> Path:
@@ -99,6 +106,8 @@ class HostClient:
         self._pending: dict[int, Future] = {}
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        self._closed: dict | None = None
         self._ready: Future = Future()
         self.dead_reason: str | None = None
         self._reader = threading.Thread(target=self._read_loop, name="dbghost-reader", daemon=True)
@@ -188,18 +197,34 @@ class HostClient:
             raise HostError(code, message, err)
         return msg.get("result", {}), state
 
-    def close(self, action: str = "auto", timeout: float = 20.0) -> None:
-        """Ask dbghost to end the session (detach/terminate per action) and exit."""
-        try:
-            if self.alive:
-                self.call("shutdown", {"action": action}, timeout=timeout)
-        except HostError:
-            pass
-        try:
-            self.proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.kill()
-        self._close_files()
+    def close(self, action: str = "auto", timeout: float = 20.0) -> dict:
+        """End the session (detach/terminate per action), stop dbghost and report how that went.
+
+        The only place that sends "shutdown", and it sends it once: closing again returns the first
+        report. "debugger" says what the engine did (ended, no_target, failed, timeout, host_died or
+        unknown), "target" what the process itself shows, "host" how dbghost.exe ended.
+        """
+        check_end_action(action)
+        with self._close_lock:
+            if self._closed is not None:
+                return self._closed
+            out: dict[str, Any] = {"requested_action": action}
+            try:
+                r, _ = self.call("shutdown", {"action": action}, timeout=timeout)
+                out.update(r)
+                out.setdefault("debugger", {"outcome": "unknown"})  # a dbghost that predates the report
+            except HostError as e:
+                outcome = {"host_timeout": "timeout", "host_died": "host_died"}.get(e.code, "failed")
+                out["debugger"] = {"outcome": outcome, "error": e.to_dict()}
+            try:
+                self.proc.wait(timeout=0.1 if out["debugger"]["outcome"] == "timeout" else 5)
+                out["host"] = {"outcome": "exited", "exit_code": self.proc.returncode}
+            except subprocess.TimeoutExpired:
+                self.kill()
+                out["host"] = {"outcome": "killed"}
+            self._close_files()
+            self._closed = out
+            return out
 
     def kill(self) -> None:
         try:

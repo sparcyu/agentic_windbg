@@ -5,7 +5,10 @@
 #include <uiautomation.h>
 #include <wrl/client.h>
 
+#include <algorithm>
+#include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <thread>
 
@@ -152,6 +155,15 @@ json describe(IUIAutomationElement* el) {
         if (SUCCEEDED(tp->get_CurrentToggleState(&ts)))
             j["toggle"] = ts == ToggleState_On ? "on" : ts == ToggleState_Off ? "off" : "indeterminate";
     }
+    ComPtr<IUIAutomationExpandCollapsePattern> ep;
+    if (SUCCEEDED(el->GetCurrentPatternAs(UIA_ExpandCollapsePatternId, IID_PPV_ARGS(&ep))) && ep) {
+        ExpandCollapseState es = ExpandCollapseState_LeafNode;
+        if (SUCCEEDED(ep->get_CurrentExpandCollapseState(&es)))
+            j["expand_state"] = es == ExpandCollapseState_Expanded    ? "expanded"
+                                : es == ExpandCollapseState_Collapsed ? "collapsed"
+                                : es == ExpandCollapseState_LeafNode  ? "leaf"
+                                                                      : "partial";
+    }
     // which actions ui_invoke could take
     json actions = json::array();
     auto has = [&](PATTERNID id) {
@@ -161,7 +173,7 @@ json describe(IUIAutomationElement* el) {
     if (has(UIA_InvokePatternId)) actions.push_back("invoke");
     if (has(UIA_SelectionItemPatternId)) actions.push_back("select");
     if (has(UIA_TogglePatternId)) actions.push_back("toggle");
-    if (has(UIA_ExpandCollapsePatternId)) actions.push_back("expand_collapse");
+    if (ep) actions.push_back("expand_collapse");
     if (has(UIA_ValuePatternId)) actions.push_back("set_value");
     if (!actions.empty()) j["actions"] = actions;
     return j;
@@ -218,23 +230,53 @@ ComPtr<IUIAutomationElement> resolve_root(IUIAutomation* uia, const json& p, DWO
     return el;
 }
 
-void walk(IUIAutomationTreeWalker* walker, IUIAutomationElement* el, int depth, int max_depth,
-          int& budget, json& node) {
+// A tree walk's node allowance. Every visited element is charged, the root included, so `used`
+// never exceeds `limit`. The flags say what kept part of the tree from being visited.
+struct WalkBudget {
+    int limit;
+    int max_depth;
+    int used = 0;
+    bool truncated = false;      // stopped at the node limit
+    bool depth_limited = false;  // some element at max_depth has children
+
+    WalkBudget(const json& p, int default_depth, int default_nodes)
+        : limit((std::max)(1, p.value("max_nodes", default_nodes))),
+          max_depth((std::max)(0, p.value("max_depth", default_depth))) {}
+
+    bool take() {
+        if (used >= limit) {
+            truncated = true;
+            return false;
+        }
+        ++used;
+        return true;
+    }
+
+    void report(json& r) const {
+        r["nodes"] = used;
+        if (truncated) r["truncated"] = true;
+        if (depth_limited) r["depth_limited"] = true;
+    }
+};
+
+// Describe `el` (already charged to the budget) and its descendants.
+void walk(IUIAutomationTreeWalker* walker, IUIAutomationElement* el, int depth, WalkBudget& budget, json& node) {
     node = describe(el);
-    if (depth >= max_depth || budget <= 0) {
+    ComPtr<IUIAutomationElement> child;
+    if (FAILED(walker->GetFirstChildElement(el, &child)) || !child) return;
+    if (depth >= budget.max_depth) {
+        budget.depth_limited = true;
         node["children_omitted"] = true;
         return;
     }
     json children = json::array();
-    ComPtr<IUIAutomationElement> child;
-    if (FAILED(walker->GetFirstChildElement(el, &child)) || !child) {
-        if (!children.empty()) node["children"] = children;
-        return;
-    }
-    while (child && budget > 0) {
-        --budget;
+    while (child) {
+        if (!budget.take()) {
+            node["children_omitted"] = true;
+            break;
+        }
         json cn;
-        walk(walker, child.Get(), depth + 1, max_depth, budget, cn);
+        walk(walker, child.Get(), depth + 1, budget, cn);
         children.push_back(std::move(cn));
         ComPtr<IUIAutomationElement> next;
         if (FAILED(walker->GetNextSiblingElement(child.Get(), &next))) break;
@@ -244,19 +286,17 @@ void walk(IUIAutomationTreeWalker* walker, IUIAutomationElement* el, int depth, 
 }
 
 json op_tree(IUIAutomation* uia, const json& p, DWORD default_pid) {
+    WalkBudget budget(p, 8, 2000);
     HWND h = nullptr;
     ComPtr<IUIAutomationElement> root = resolve_root(uia, p, default_pid, &h);
-    int max_depth = p.value("max_depth", 8);
-    int budget = p.value("max_nodes", 2000);
     ComPtr<IUIAutomationTreeWalker> walker;
     HRESULT hr = p.value("raw", false) ? uia->get_RawViewWalker(&walker) : uia->get_ControlViewWalker(&walker);
     if (FAILED(hr) || !walker) throw_rpc("ui_error", "could not get a UIA tree walker", hr);
     json node;
-    int start_budget = budget;
-    walk(walker.Get(), root.Get(), 0, max_depth, budget, node);
+    budget.take();
+    walk(walker.Get(), root.Get(), 0, budget, node);
     json r = {{"hwnd", hex((uintptr_t)h)}, {"root", node}};
-    if (budget <= 0) r["truncated"] = true;
-    r["nodes"] = start_budget - budget + 1;
+    budget.report(r);
     return r;
 }
 
@@ -308,69 +348,95 @@ ComPtr<IUIAutomationElement> find_target(IUIAutomation* uia, IUIAutomationElemen
     return el;
 }
 
-// Apply one action verb to an element. `text` carries the value for set_value. Returns the verb
-// actually performed, or "" when none applied. Shared by ui_invoke and ui_walk_find (the latter
-// reaches elements that condition-based find_target cannot see).
-std::string apply_action(IUIAutomationElement* el, const std::string& want, const std::string& text) {
+// What an action did: the verb performed, or "" with the last failure (S_OK: no such pattern).
+struct ActionResult {
+    std::string did;
+    HRESULT hr = S_OK;
+};
+
+// Apply one action verb to an element. `text` carries the value for set_value. "auto" performs
+// the first of invoke, select, toggle, expand that works. Shared by ui_invoke and ui_walk_find
+// (the latter reaches elements that condition-based find_target cannot see).
+ActionResult apply_action(IUIAutomationElement* el, const std::string& want, const std::string& text) {
+    ActionResult r;
+    auto done = [&](HRESULT hr) {
+        if (SUCCEEDED(hr)) r.did = want;
+        else r.hr = hr;
+    };
     if (want == "invoke") {
         ComPtr<IUIAutomationInvokePattern> ip;
-        if (SUCCEEDED(el->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&ip))) && ip)
-            if (SUCCEEDED(ip->Invoke())) return "invoke";
-        return "";
-    }
-    if (want == "select") {
+        if (SUCCEEDED(el->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&ip))) && ip) done(ip->Invoke());
+    } else if (want == "select") {
         ComPtr<IUIAutomationSelectionItemPattern> sp;
         if (SUCCEEDED(el->GetCurrentPatternAs(UIA_SelectionItemPatternId, IID_PPV_ARGS(&sp))) && sp)
-            if (SUCCEEDED(sp->Select())) return "select";
-        return "";
-    }
-    if (want == "toggle") {
+            done(sp->Select());
+    } else if (want == "toggle") {
         ComPtr<IUIAutomationTogglePattern> tp;
-        if (SUCCEEDED(el->GetCurrentPatternAs(UIA_TogglePatternId, IID_PPV_ARGS(&tp))) && tp)
-            if (SUCCEEDED(tp->Toggle())) return "toggle";
-        return "";
-    }
-    if (want == "expand" || want == "collapse") {
+        if (SUCCEEDED(el->GetCurrentPatternAs(UIA_TogglePatternId, IID_PPV_ARGS(&tp))) && tp) done(tp->Toggle());
+    } else if (want == "expand" || want == "collapse") {
         ComPtr<IUIAutomationExpandCollapsePattern> ep;
         if (SUCCEEDED(el->GetCurrentPatternAs(UIA_ExpandCollapsePatternId, IID_PPV_ARGS(&ep))) && ep)
-            if (SUCCEEDED(want == "expand" ? ep->Expand() : ep->Collapse())) return want;
-        return "";
-    }
-    if (want == "set_value") {
+            done(want == "expand" ? ep->Expand() : ep->Collapse());
+    } else if (want == "set_value") {
         ComPtr<IUIAutomationValuePattern> vp;
         if (SUCCEEDED(el->GetCurrentPatternAs(UIA_ValuePatternId, IID_PPV_ARGS(&vp))) && vp) {
             BOOL ro = FALSE;
-            if (SUCCEEDED(vp->get_CurrentIsReadOnly(&ro)) && ro) return "";
-            el->SetFocus();
+            if (SUCCEEDED(vp->get_CurrentIsReadOnly(&ro)) && ro) return r;
+            el->SetFocus();  // a courtesy to controls that expect it; SetValue decides the outcome
             BstrGuard b(to_wide(text));
-            if (SUCCEEDED(vp->SetValue(b.b))) return "set_value";
+            done(vp->SetValue(b.b));
         }
-        return "";
-    }
-    if (want == "auto") {
-        static const char* kAuto[] = {"invoke", "select", "toggle", "expand"};
-        for (const char* v : kAuto) {
-            std::string d = apply_action(el, v, text);
-            if (!d.empty()) return d;
+    } else if (want == "auto") {
+        for (const char* v : {"invoke", "select", "toggle", "expand"}) {
+            ActionResult one = apply_action(el, v, text);
+            if (!one.did.empty()) return one;
+            if (FAILED(one.hr)) r.hr = one.hr;
         }
     }
-    return "";
+    return r;
+}
+
+// Read and check the action (and its text) before anything is searched for or touched.
+std::string action_param(const json& p, const char* def, bool walker) {
+    std::string want = lower(p.value("action", std::string(def)));
+    static const std::set<std::string> common = {"auto", "invoke", "select", "toggle", "expand", "collapse", "set_value"};
+    if (!common.count(want) && want != (walker ? "none" : "focus"))
+        throw_rpc("bad_params", "unknown action '" + want + "'; use " + (walker ? "none" : "focus") +
+                                    ", auto, invoke, select, toggle, expand, collapse or set_value");
+    if (want == "set_value" && !(p.contains("text") && p["text"].is_string()))
+        throw_rpc("bad_params", "action set_value needs text");
+    return want;
+}
+
+std::string perform(IUIAutomationElement* el, const std::string& want, const json& p) {
+    ActionResult r = apply_action(el, want, want == "set_value" ? p["text"].get<std::string>() : std::string());
+    if (r.did.empty())
+        throw_rpc("unsupported",
+                  FAILED(r.hr) ? "the control did not perform the requested action"
+                               : "the control does not support the requested action; see 'actions' from ui_tree",
+                  r.hr);
+    return r.did;
 }
 
 json op_invoke(IUIAutomation* uia, const json& p, DWORD default_pid) {
+    std::string want = action_param(p, "auto", false);
     ComPtr<IUIAutomationElement> root = resolve_root(uia, p, default_pid, nullptr);
     ComPtr<IUIAutomationElement> el = find_target(uia, root.Get(), p);
     if (!el) throw_rpc("not_found", "no control matched (name / control_type / automation_id) under that window");
 
-    std::string want = lower(p.value("action", std::string("auto")));
     if (p.value("focus", false) || want == "focus") {
-        el->SetFocus();
-        if (want == "focus") return {{"action", "focus"}, {"element", describe(el.Get())}};
+        // SetFocus also "succeeds" on a control that cannot have the focus, such as a label.
+        BOOL can = TRUE, has = FALSE;
+        if (SUCCEEDED(el->get_CurrentIsKeyboardFocusable(&can)) && !can)
+            throw_rpc("unsupported", "the control cannot take the keyboard focus");
+        HRESULT hr = el->SetFocus();
+        if (FAILED(hr)) throw_rpc("ui_error", "the control did not take the focus", hr);
+        if (want == "focus") {
+            el->get_CurrentHasKeyboardFocus(&has);  // false when, say, its window stayed in the background
+            return {{"action", "focus"}, {"focused", has != FALSE}, {"element", describe(el.Get())}};
+        }
     }
-
-    std::string did = apply_action(el.Get(), want, p.value("text", std::string()));
-    if (did.empty())
-        throw_rpc("unsupported", "the control does not support the requested action; see 'actions' from ui_tree");
+    std::string did = perform(el.Get(), want, p);
     return {{"action", did}, {"element", describe(el.Get())}};
 }
 
@@ -386,11 +452,13 @@ json op_set_value(IUIAutomation* uia, const json& p, DWORD default_pid) {
     BOOL ro = FALSE;
     if (SUCCEEDED(vp->get_CurrentIsReadOnly(&ro)) && ro)
         throw_rpc("unsupported", "the control is read-only");
-    el->SetFocus();
+    HRESULT focus = el->SetFocus();  // a courtesy to controls that expect it; SetValue decides the outcome
     BstrGuard b(to_wide(p["text"].get<std::string>()));
     HRESULT hr = vp->SetValue(b.b);
     if (FAILED(hr)) throw_rpc("ui_error", "ValuePattern.SetValue failed", hr);
-    return {{"ok", true}, {"element", describe(el.Get())}};
+    json r = {{"ok", true}, {"element", describe(el.Get())}};
+    if (FAILED(focus)) r["focus_error"] = hr_text(focus);
+    return r;
 }
 
 // ---- walk-located operations ------------------------------------------------------------
@@ -400,39 +468,47 @@ json op_set_value(IUIAutomation* uia, const json& p, DWORD default_pid) {
 // an element by walking the RAW view tree (budget- and depth-bounded like op_tree) and then acts
 // on it through the same apply_action verbs as ui_invoke.
 
-void walk_find(IUIAutomationTreeWalker* walker, IUIAutomationElement* el, int depth, int max_depth,
-               int& budget, const std::string& name, const std::string& aid,
-               std::vector<ComPtr<IUIAutomationElement>>& hits) {
-    if (budget <= 0) return;
-    --budget;
+// `el` matches when its name OR its automation id equals the wanted one.
+bool walk_matches(IUIAutomationElement* el, const std::string& name, const std::string& aid) {
+    auto equals = [](HRESULT hr, BSTR b, const std::string& want) {
+        if (FAILED(hr) || !b) return false;
+        bool same = bstr_to_utf8(b) == want;
+        SysFreeString(b);
+        return same;
+    };
     BSTR b = nullptr;
-    if (!name.empty() && SUCCEEDED(el->get_CurrentName(&b)) && b) {
-        std::string s = bstr_to_utf8(b);
-        SysFreeString(b);
-        b = nullptr;
-        if (s == name) {
-            hits.push_back(el);
-            return;  // do not descend into a match's subtree
-        }
+    if (!name.empty()) {
+        HRESULT hr = el->get_CurrentName(&b);
+        if (equals(hr, b, name)) return true;
     }
-    if (!aid.empty() && SUCCEEDED(el->get_CurrentAutomationId(&b)) && b) {
-        std::string s = bstr_to_utf8(b);
-        SysFreeString(b);
-        b = nullptr;
-        if (s == aid) {
-            hits.push_back(el);
-            return;
-        }
+    b = nullptr;
+    if (!aid.empty()) {
+        HRESULT hr = el->get_CurrentAutomationId(&b);
+        if (equals(hr, b, aid)) return true;
     }
-    if (depth >= max_depth) return;
+    return false;
+}
+
+// Collect the matches among `el` (already charged to the budget) and its descendants. The inside
+// of a match is not searched.
+void walk_find(IUIAutomationTreeWalker* walker, IUIAutomationElement* el, int depth, WalkBudget& budget,
+               const std::string& name, const std::string& aid, std::vector<ComPtr<IUIAutomationElement>>& hits) {
+    if (walk_matches(el, name, aid)) {
+        hits.push_back(el);
+        return;
+    }
     ComPtr<IUIAutomationElement> child;
     if (FAILED(walker->GetFirstChildElement(el, &child)) || !child) return;
-    do {
-        walk_find(walker, child.Get(), depth + 1, max_depth, budget, name, aid, hits);
+    if (depth >= budget.max_depth) {
+        budget.depth_limited = true;
+        return;
+    }
+    while (child && budget.take()) {
+        walk_find(walker, child.Get(), depth + 1, budget, name, aid, hits);
         ComPtr<IUIAutomationElement> next;
-        if (FAILED(walker->GetNextSiblingElement(child.Get(), &next)) || !next) break;
+        if (FAILED(walker->GetNextSiblingElement(child.Get(), &next))) break;
         child = next;
-    } while (budget > 0);
+    }
 }
 
 json op_walk_find(IUIAutomation* uia, const json& p, DWORD default_pid) {
@@ -440,33 +516,30 @@ json op_walk_find(IUIAutomation* uia, const json& p, DWORD default_pid) {
     std::string aid = p.value("automation_id", std::string());
     if (name.empty() && aid.empty())
         throw_rpc("bad_params", "ui_walk_find needs name and/or automation_id");
-    HWND h = nullptr;
-    ComPtr<IUIAutomationElement> root = resolve_root(uia, p, default_pid, &h);
-    int max_depth = p.value("max_depth", 14);
-    int budget = p.value("max_nodes", 6000);
+    std::string want = action_param(p, "none", true);
     int occurrence = p.value("occurrence", 0);
+    WalkBudget budget(p, 14, 6000);
+    ComPtr<IUIAutomationElement> root = resolve_root(uia, p, default_pid, nullptr);
     ComPtr<IUIAutomationTreeWalker> walker;
     if (FAILED(uia->get_RawViewWalker(&walker)) || !walker)
         throw_rpc("ui_error", "could not get the raw-view walker");
     std::vector<ComPtr<IUIAutomationElement>> hits;
-    int start_budget = budget;
-    walk_find(walker.Get(), root.Get(), 0, max_depth, budget, name, aid, hits);
-    if (occurrence < 0 || occurrence >= (int)hits.size())
-        throw_rpc("not_found",
-                  "no walk-visible element matched (name / automation_id) within the depth/budget");
-    ComPtr<IUIAutomationElement> el = hits[occurrence];
-    json r = {{"matched", describe(el.Get())},
-              {"hits", (int)hits.size()},
-              {"nodes", start_budget - budget + 1}};
-    if (budget <= 0) r["truncated"] = true;
-    std::string want = lower(p.value("action", std::string("none")));
-    if (want != "none") {
-        std::string did = apply_action(el.Get(), want, p.value("text", std::string()));
-        if (did.empty())
-            throw_rpc("unsupported",
-                      "the matched control does not support the requested action; see 'actions'");
-        r["action"] = did;
+    budget.take();
+    walk_find(walker.Get(), root.Get(), 0, budget, name, aid, hits);
+    json found = {{"hits", hits.size()}};
+    budget.report(found);
+    if (occurrence < 0 || occurrence >= (int)hits.size()) {
+        std::string why = hits.empty() ? "no element matched (name / automation_id)"
+                                       : "occurrence " + std::to_string(occurrence) + " is out of range; " +
+                                             std::to_string(hits.size()) + " matched";
+        if (budget.truncated) why += "; the walk stopped at max_nodes";
+        if (budget.depth_limited) why += "; elements below max_depth were not searched";
+        throw RpcError{"not_found", why, S_OK, found};
     }
+    ComPtr<IUIAutomationElement> el = hits[occurrence];
+    json r = found;
+    r["matched"] = describe(el.Get());  // as found, before the action
+    if (want != "none") r["action"] = perform(el.Get(), want, p);
     return r;
 }
 
@@ -486,134 +559,199 @@ json op_post_chars(IUIAutomation* uia, const json& p, DWORD default_pid) {
         throw_rpc("unsupported",
                   "the located control has no native window handle; posted characters cannot reach it");
     std::wstring chars = to_wide(p["text"].get<std::string>());
-    for (wchar_t c : chars)
-        PostMessageW((HWND)(uintptr_t)target, WM_CHAR, (WPARAM)c, 0);
     bool enter = p.value("enter", false);
-    if (enter) {
-        PostMessageW((HWND)(uintptr_t)target, WM_KEYDOWN, (WPARAM)VK_RETURN, 0);
-        PostMessageW((HWND)(uintptr_t)target, WM_KEYUP, (WPARAM)VK_RETURN, 0);
+    int posted = 0;
+    auto post = [&](UINT msg, WPARAM wp, const char* what) {
+        if (PostMessageW((HWND)target, msg, wp, 0)) return;
+        HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
+        throw RpcError{"ui_error",
+                       std::string("posting ") + what + " failed after " + std::to_string(posted) + " of " +
+                           std::to_string(chars.size()) + " characters; those already posted will still be delivered",
+                       hr,
+                       {{"posted", posted}, {"requested", chars.size()}}};
+    };
+    for (wchar_t c : chars) {
+        post(WM_CHAR, (WPARAM)c, "text");
+        ++posted;
     }
-    return {{"posted", (int)chars.size()}, {"native_hwnd", hex((uintptr_t)target)}, {"enter", enter},
+    if (enter) {
+        post(WM_KEYDOWN, VK_RETURN, "Enter");
+        post(WM_KEYUP, VK_RETURN, "Enter");
+    }
+    // Queued, not yet handled: read the control back to see what it made of the characters.
+    return {{"posted", posted}, {"native_hwnd", hex((uintptr_t)target)}, {"enter", enter},
             {"element", describe(el.Get())}};
 }
 
 }  // namespace
 
 // ---- worker thread + bounded dispatch ---------------------------------------------------
+//
+// One worker thread owns every UIA object and runs one job at a time, in arrival order. A timer
+// thread answers a job whose time is up:
+//   started     -> ui_timeout. The call cannot be cancelled and may still take effect; its late
+//                  result is dropped.
+//   not started -> ui_busy. The job is removed, so it never runs and can safely be sent again.
+// Each job is answered exactly once, with the lock held, so stop() leaves no reply behind. The
+// threads are detached and share the state: a worker blocked in a frozen process cannot be joined.
 
-struct UiaService::Impl {
-    std::thread worker;
-    std::mutex mu;
-    std::condition_variable cv;
-    bool quit = false;
+using Clock = std::chrono::steady_clock;
 
+struct UiaService::State {
     struct Job {
         std::string method;
         json params;
-        DWORD default_pid;
-        // result
-        std::mutex m;
-        std::condition_variable done_cv;
-        bool done = false;
-        json result;
-        RpcError error;
-        bool failed = false;
+        DWORD default_pid = 0;
+        Reply reply;
+        int timeout_ms = 0;
+        Clock::time_point start_by;  // ui_busy if not started by then
+        Clock::time_point finish_by;
+        bool answered = false;
+
+        void answer(const json* result, const RpcError* error) {
+            if (answered) return;
+            answered = true;
+            reply(result, error);
+        }
     };
-    std::shared_ptr<Job> pending;  // at most one queued/running
+    using JobPtr = std::shared_ptr<Job>;
 
-    ComPtr<IUIAutomation> uia;  // created lazily, lives on the worker thread
-    bool com_ready = false;
+    std::mutex mu;
+    std::condition_variable work_cv, timer_cv;
+    std::deque<JobPtr> queue;
+    JobPtr running;
+    bool threads_started = false;
+    bool quit = false;
 
-    Impl() {
-        worker = std::thread([this] { run(); });
-    }
-    ~Impl() {
-        {
-            std::lock_guard<std::mutex> g(mu);
-            quit = true;
+    static json execute(ComPtr<IUIAutomation>& uia, const Job& job) {
+        if (!uia) {
+            HRESULT hr = CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia));
+            if (FAILED(hr) || !uia) throw_rpc("ui_error", "could not create the UI Automation engine", hr);
         }
-        cv.notify_all();
-        if (worker.joinable()) worker.join();
+        if (job.method == "ui_windows") return op_windows(uia.Get(), job.params, job.default_pid);
+        if (job.method == "ui_tree") return op_tree(uia.Get(), job.params, job.default_pid);
+        if (job.method == "ui_invoke") return op_invoke(uia.Get(), job.params, job.default_pid);
+        if (job.method == "ui_set_value") return op_set_value(uia.Get(), job.params, job.default_pid);
+        if (job.method == "ui_walk_find") return op_walk_find(uia.Get(), job.params, job.default_pid);
+        if (job.method == "ui_post_chars") return op_post_chars(uia.Get(), job.params, job.default_pid);
+        throw_rpc("unknown_method", "unknown UI method '" + job.method + "'");
     }
 
-    void run() {
+    void work() {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        for (;;) {
-            std::shared_ptr<Job> job;
-            {
-                std::unique_lock<std::mutex> lk(mu);
-                cv.wait(lk, [this] { return quit || pending != nullptr; });
-                if (quit && !pending) break;
-                job = pending;
-                pending = nullptr;
+        {
+            ComPtr<IUIAutomation> uia;
+            std::unique_lock<std::mutex> lk(mu);
+            for (;;) {
+                work_cv.wait(lk, [this] { return quit || !queue.empty(); });
+                if (quit) break;
+                JobPtr job = queue.front();
+                queue.pop_front();
+                running = job;
+                timer_cv.notify_all();
+                lk.unlock();
+
+                json result;
+                std::optional<RpcError> error;
+                try {
+                    result = execute(uia, *job);
+                } catch (const RpcError& e) {
+                    error = e;
+                } catch (const json::exception& e) {
+                    error = RpcError{"bad_params", e.what()};
+                } catch (const std::exception& e) {
+                    error = RpcError{"ui_error", e.what()};
+                }
+
+                lk.lock();
+                running = nullptr;
+                job->answer(error ? nullptr : &result, error ? &*error : nullptr);
             }
-            if (job) execute(*job);
         }
-        uia.Reset();
         CoUninitialize();
     }
 
-    void execute(Job& job) {
-        try {
-            if (!com_ready) {
-                HRESULT hr =
-                    CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia));
-                if (FAILED(hr) || !uia) throw_rpc("ui_error", "could not create the UI Automation engine", hr);
-                com_ready = true;
+    void watch() {
+        std::unique_lock<std::mutex> lk(mu);
+        while (!quit) {
+            Clock::time_point now = Clock::now();
+            Clock::time_point next = (Clock::time_point::max)();
+            if (running && !running->answered) {
+                if (now >= running->finish_by) {
+                    RpcError e{"ui_timeout",
+                               "the UI Automation call did not finish within " + std::to_string(running->timeout_ms) +
+                                   "ms and may still take effect. The target's UI thread may be frozen (stopped at a "
+                                   "breakpoint); let it run, then check before repeating an action."};
+                    running->answer(nullptr, &e);
+                } else {
+                    next = running->finish_by;
+                }
             }
-            json r;
-            if (job.method == "ui_windows") r = op_windows(uia.Get(), job.params, job.default_pid);
-            else if (job.method == "ui_tree") r = op_tree(uia.Get(), job.params, job.default_pid);
-            else if (job.method == "ui_invoke") r = op_invoke(uia.Get(), job.params, job.default_pid);
-            else if (job.method == "ui_set_value") r = op_set_value(uia.Get(), job.params, job.default_pid);
-            else if (job.method == "ui_walk_find") r = op_walk_find(uia.Get(), job.params, job.default_pid);
-            else if (job.method == "ui_post_chars") r = op_post_chars(uia.Get(), job.params, job.default_pid);
-            else throw_rpc("unknown_method", "unknown UI method '" + job.method + "'");
-            std::lock_guard<std::mutex> g(job.m);
-            job.result = std::move(r);
-            job.done = true;
-        } catch (const RpcError& e) {
-            std::lock_guard<std::mutex> g(job.m);
-            job.error = e;
-            job.failed = true;
-            job.done = true;
-        } catch (const std::exception& e) {
-            std::lock_guard<std::mutex> g(job.m);
-            job.error = RpcError{"ui_error", e.what()};
-            job.failed = true;
-            job.done = true;
+            for (auto it = queue.begin(); it != queue.end();) {
+                if (now >= (*it)->start_by) {
+                    RpcError e{"ui_busy",
+                               "a previous UI Automation call is still in progress (it may be waiting on a frozen "
+                               "target UI), so this one was not started; try again once the target is running"};
+                    (*it)->answer(nullptr, &e);
+                    it = queue.erase(it);
+                } else {
+                    next = (std::min)(next, (*it)->start_by);
+                    ++it;
+                }
+            }
+            if (next == (Clock::time_point::max)()) timer_cv.wait(lk);
+            else timer_cv.wait_until(lk, next);
         }
-        job.done_cv.notify_all();
     }
 };
 
-UiaService::UiaService() : impl_(std::make_unique<Impl>()) {}
-UiaService::~UiaService() = default;
+UiaService::UiaService() : state_(std::make_shared<State>()) {}
+UiaService::~UiaService() { stop(); }
 
-json UiaService::call(const std::string& method, const json& params, unsigned long default_pid) {
-    int timeout_ms = params.value("timeout_ms", 8000);
-    if (timeout_ms < 500) timeout_ms = 500;
-
-    auto job = std::make_shared<Impl::Job>();
+void UiaService::submit(const std::string& method, const json& params, unsigned long default_pid, Reply reply) {
+    auto job = std::make_shared<State::Job>();
     job->method = method;
     job->params = params;
     job->default_pid = (DWORD)default_pid;
+    job->reply = std::move(reply);
+    job->timeout_ms = (std::max)(500, params.value("timeout_ms", 8000));
 
-    {
-        std::unique_lock<std::mutex> lk(impl_->mu);
-        if (impl_->pending)
-            throw_rpc("ui_busy", "a previous UI Automation call is still in progress (it may be waiting on a "
-                                 "frozen target UI); try again once the target is running");
-        impl_->pending = job;
+    std::lock_guard<std::mutex> g(state_->mu);
+    if (state_->quit) {
+        RpcError e{"session_ended", "the debugging session is ending"};
+        job->answer(nullptr, &e);
+        return;
     }
-    impl_->cv.notify_one();
+    Clock::time_point now = Clock::now();
+    job->finish_by = now + std::chrono::milliseconds(job->timeout_ms);
+    // Behind a call that has already timed out there is little hope: wait only briefly, in case the
+    // target has just been resumed (the blocked call then takes up to about half a second to end).
+    bool stuck = state_->running && state_->running->answered;
+    job->start_by = stuck ? (std::min)(job->finish_by, now + std::chrono::milliseconds(2000)) : job->finish_by;
+    state_->queue.push_back(job);
+    if (!state_->threads_started) {
+        state_->threads_started = true;
+        std::thread([s = state_] { s->work(); }).detach();
+        std::thread([s = state_] { s->watch(); }).detach();
+    }
+    state_->work_cv.notify_all();
+    state_->timer_cv.notify_all();
+}
 
-    std::unique_lock<std::mutex> lk(job->m);
-    if (!job->done_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] { return job->done; })) {
-        throw_rpc("ui_timeout", "the UI Automation call did not finish within " + std::to_string(timeout_ms) +
-                                    "ms. The target's UI thread may be frozen (stopped at a breakpoint); let it "
-                                    "run, then retry.");
+bool UiaService::stop() {
+    std::lock_guard<std::mutex> g(state_->mu);
+    if (!state_->quit) {
+        state_->quit = true;
+        if (state_->running) {
+            RpcError e{"session_ended", "the debugging session ended before the UI Automation call finished; it may "
+                                        "still take effect"};
+            state_->running->answer(nullptr, &e);
+        }
+        RpcError e{"session_ended", "the debugging session ended before the UI Automation call was started"};
+        for (auto& job : state_->queue) job->answer(nullptr, &e);
+        state_->queue.clear();
+        state_->work_cv.notify_all();
+        state_->timer_cv.notify_all();
     }
-    if (job->failed) throw_rpc(job->error.code, job->error.message, job->error.hr);
-    return job->result;
+    return !state_->running;
 }

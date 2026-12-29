@@ -201,24 +201,48 @@ def test_list_processes(core):
     assert any(p.get("note") == "this debugger host" for p in r["processes"])
 
 
-def test_cli_through_daemon(app_cmd, tmp_path, monkeypatch):
+@pytest.fixture
+def awdbg(monkeypatch):
+    """Runs one CLI command, a process of its own, against a daemon private to the test."""
     monkeypatch.setenv("AGENTIC_WINDBG_PIPE", f"agentic-windbg-test-{os.getpid()}")
     env = {**os.environ, "PYTHONPATH": str(os.path.join(os.path.dirname(__file__), ".."))}
 
-    def awdbg(*args):
+    def run(*args):
         out = subprocess.run([sys.executable, "-m", "awdbg", "--compact", *args],
                              capture_output=True, env=env, timeout=120)
         return json.loads(out.stdout)
 
-    try:
-        exe = app_cmd()
-        r = awdbg("launch", "--hidden", "--stop-at", "testapp!compute", exe, "loop", "2")
-        assert r["stop"]["reason"] == "breakpoint", r
-        assert awdbg("stack")["frames"][0]["function"] == "testapp!compute"
-        assert awdbg("x", "k", "--grep", "compute")["output"]
-        assert awdbg("end")["ended"] is True
-    finally:
-        awdbg("daemon", "stop")
+    yield run
+    run("daemon", "stop")
+
+
+def test_abandoned_cli_session_expires_in_the_daemon(awdbg, app_cmd):
+    awdbg("launch", "--hidden", app_cmd())  # persistent, as every CLI session is by default
+    r = awdbg("launch", "--hidden", "--expire-after", "2", app_cmd())
+    assert r["expiry"]["after_s"] == 2
+    deadline = time.time() + 20
+    while len((r := awdbg("sessions"))["sessions"]) > 1 and time.time() < deadline:
+        time.sleep(0.5)
+    assert [s["session"] for s in r["sessions"]] == ["s1"] and "expiry" not in r["sessions"][0]
+    closed = r["recently_closed"][0]
+    assert closed["session"] == "s2" and closed["reason"] == "expired"
+    assert awdbg("status")["state"] == "break"  # the other session is untouched
+
+
+def test_cli_through_daemon(awdbg, app_cmd):
+    exe = app_cmd()
+    r = awdbg("launch", "--hidden", "--stop-at", "testapp!compute", exe, "loop", "2")
+    assert r["stop"]["reason"] == "breakpoint", r
+    assert awdbg("stack")["frames"][0]["function"] == "testapp!compute"
+    everything = awdbg("x", "k")
+    assert "testapp!main" in everything["output"] and "shaping" not in everything
+    r = awdbg("x", "--grep", "compute", "k")
+    lines, grep = r["output"].splitlines(), r["shaping"]["output"]["grep"]
+    assert lines and all("compute" in ln for ln in lines)
+    assert grep["matched_lines"] == len(lines) < grep["total_lines"]
+    r = awdbg("x", "--grep", "no_such_text", "k")
+    assert r["output"] == "" and r["shaping"]["output"]["grep"]["matched_lines"] == 0
+    assert awdbg("end")["ended"] is True
 
 
 def test_step_out_reports_step_complete(core, app_cmd):

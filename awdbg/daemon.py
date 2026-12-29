@@ -121,6 +121,7 @@ class Daemon:
 
     def _idle_watch(self) -> None:
         while not self.stop.wait(5):
+            self.core.sweep()
             idle = time.time() - self.last_activity
             if not self.core.sessions and not self.active and idle > self.idle_timeout_s:
                 self.stop.set()

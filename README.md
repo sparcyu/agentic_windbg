@@ -7,7 +7,7 @@ do next.
 
 You can drive it two ways:
 
-- an **MCP server** (25 tools: launch, attach, go, step, stack, locals, bp_set, exec, ...)
+- an **MCP server** (launch, attach, go, step, stack, locals, bp_set, exec, ...)
 - the **`awdbg` CLI**, which prints JSON and keeps sessions alive between calls through a
   background daemon
 
@@ -111,14 +111,20 @@ python -m awdbg bp set '`testapp.cpp:47`'
 python -m awdbg go
 python -m awdbg stack
 python -m awdbg locals --depth 1
-python -m awdbg x "dv /t"
+python -m awdbg x --grep sum "dv /t"
 python -m awdbg end
 python -m awdbg daemon stop
 ```
 
-Installed, the command is `awdbg`. Options go **before** the program; everything after the
-program path is passed to it. The first command starts the daemon. It exits on its own after 30
+Installed, the command is `awdbg`. `launch` and `x` pass everything after the program or command
+through, so their options go **before** it: `x --grep compute k` filters, `x k --grep compute` sends
+the option to WinDbg. The first command starts the daemon. It exits on its own after 30
 idle minutes with no open sessions. `awdbg --help` lists every command.
+
+For unattended runs, `launch --expire-after 600` (MCP: `expire_after_s`) ends the session after ten
+minutes without a request; each request renews it. By default sessions never expire. `sessions`
+shows the time left, and lists sessions that expired or whose debugger died as `recently_closed`,
+with the result of the cleanup.
 
 In Git Bash, MSYS rewrites arguments such as `/t` into paths. Prefix the command with
 `MSYS_NO_PATHCONV=1` or use PowerShell.
@@ -151,18 +157,34 @@ Two things to know: an `automation_id` is not always unique (file dialog rows ar
 application by invoking its Close button; Excel can hang when it shuts down inside a UI
 Automation call. Post it a close message instead.
 
+Calls run one at a time and give up after `timeout_ms` (default 8000, at least 500). The two errors
+mean different things:
+
+- `ui_timeout`: the call was started. An action may still take effect once the target runs again,
+  so look before you repeat it.
+- `ui_busy`: an earlier call is stuck, and this one was **not** started. Repeating it is safe.
+
+Other requests, such as `status` and `break_in`, are answered while a UI call waits.
+
+`ui_invoke` takes `action`: `invoke`, `select`, `toggle`, `expand`, `collapse`, `focus`, or `auto`,
+which performs the first of invoke, select, toggle, expand that the control accepts. `ui_tree` shows
+the outcome (`toggle`, `expand_state`, `value`).
+
 `ui_walk_find` exists because condition-based addressing cannot reach every actionable element:
 some controls expose their actionable patterns only outside the control view, or only through the
 raw-view tree. `ui_walk_find` walks the raw view (depth- and budget-bounded like `ui_tree`) to
-locate an element by `name`/`automation_id`, then performs an `ui_invoke`-style verb on it
-(including the `expand`/`collapse` verbs). `occurrence` selects among several matches. Example:
+locate an element whose `name` **or** `automation_id` is equal, and reports it. Only if you pass
+`action` does it act: the `ui_invoke` verbs except `focus`, plus `set_value` with `text`. `hits` is
+the number of matches, `nodes` the elements visited; `truncated` and `depth_limited` say that
+`max_nodes` or `max_depth` cut the search short. `occurrence` selects among several matches. Example:
 backstage recent-files items in Office expose Invoke only to a raw-view walk-locate.
 
 `ui_post_chars` posts `WM_CHAR` messages (optionally finishing with a posted Enter) into the
 located control's native window handle. Posted messages are delivered by the target's own UI
 thread and need no foreground or activation rights; genuine Win32 edit controls (e.g. an Open
 dialog's filename box) receive them verbatim, which completes an already-open dialog. Managed or
-NetUI text sinks ignore posted messages — use `ui_set_value` there.
+NetUI text sinks ignore posted messages — use `ui_set_value` there. Success means the characters
+were queued, so read the control back to confirm.
 
 ### Replies
 
@@ -197,7 +219,10 @@ session also writes `transcript.jsonl` and `dbghost.log` under
 - **Attaching never kills the target.** If the debugger host dies, an attached process is
   detached, not terminated, unless you pass `kill_on_exit=true`. A launched process is
   terminated with its session.
-- `end_session(action="auto")` detaches from attached processes and terminates launched ones.
+- `end_session(action="auto")` detaches from attached processes and terminates launched ones. The
+  reply separates what the debugger did (`debugger`) from what the process itself shows afterwards
+  (`target`). `verified` is true only if a terminated process was seen to exit, or a detached one
+  to be running. `ended` just means that the session is closed.
 - `attach(noninvasive=true)` only suspends and reads the process: no breakpoints, no code
   changes. Use it on processes you cannot afford to disturb.
 - WinDbg's `.shell` command is disabled unless you pass `--allow-shell`.
@@ -270,8 +295,14 @@ still waiting: `status`, `events`, `wait` and `break` are answered while the tar
 ## Tests
 
 ```powershell
-python -m pytest
+python -m pytest                                  # everything
+python -m pytest -m "not desktop"                 # opens no windows
+python -m pytest -m "desktop and not excel"       # UI automation of testapp's window
+python -m pytest -m excel                         # a real Excel
 ```
+
+The last two need an interactive desktop. Leave it alone while they run: a drop-down list closes
+when another window is activated.
 
 The integration tests drive `testapp.exe` (project `TestApp`: loop, crash, C++ throw, `__debugbreak`,
 a waiting worker for attach, and a `gui` window for UI automation) through the whole stack,
@@ -287,7 +318,13 @@ Excel. The suite runs it too (`-m "not excel"` leaves it out), and it works on i
 ```powershell
 build\x64\Debug\excel_open_test.exe                  # opens tests\data\awdbg_example.xlsx
 build\x64\Debug\excel_open_test.exe C:\path\my.xlsx  # any other workbook; prints A1
+build\x64\Debug\excel_open_test.exe --strict         # Excel must also exit by itself, with code 0
 ```
+
+Excel sometimes closes its last window but keeps its process running, with or without a debugger.
+Without `--strict` that still passes, labeled `PASSED (workbook only)`; with it, as in the suite, it
+fails. The `RESULT` line reports the workbook, windows, process exit, exit code and forced cleanup
+separately. The suite also plays these outcomes with a fake host, without Excel.
 
 It exits with 0 (passed), 1 (failed) or 2 (Excel is not installed), and needs an English Excel.
 

@@ -47,6 +47,23 @@ constexpr int64_t kDefaultExecTimeoutMs = 60000;
 constexpr int64_t kDefaultRunWaitMs = 10000;
 constexpr int64_t kDefaultStartWaitMs = 30000;
 constexpr size_t kMaxEvents = 4000;
+constexpr DWORD kTargetExitWaitMs = 5000;  // for a terminated target's process object to be signaled
+
+bool valid_end_action(const std::string& a) { return a == "auto" || a == "detach" || a == "terminate"; }
+
+// What became of the target process, read from the process itself rather than from the engine.
+json observe_process(ULONG pid, HANDLE process, DWORD open_error, DWORD wait_ms) {
+    json t = {{"pid", pid}};
+    if (!process) {
+        t["outcome"] = "unverified";
+        t["reason"] = "could not open the process: " + hr_text(HRESULT_FROM_WIN32(open_error));
+        return t;
+    }
+    DWORD w = WaitForSingleObject(process, wait_ms), code = 0;
+    t["outcome"] = w == WAIT_OBJECT_0 ? "exited" : w == WAIT_TIMEOUT ? "running" : "unverified";
+    if (w == WAIT_OBJECT_0 && GetExitCodeProcess(process, &code)) t["exit_code"] = code;
+    return t;
+}
 
 const char* exception_name(ULONG code) {
     switch (code) {
@@ -474,7 +491,7 @@ STDMETHODIMP EventCallbacks::SystemError(ULONG error, ULONG level) {
 // ---------------------------------------------------------------------------
 // Host: setup
 
-Host::Host() : out_cb_(this), ev_cb_(this) {}
+Host::Host() : out_cb_(this), ev_cb_(this), uia_(std::make_unique<UiaService>()) {}
 Host::~Host() = default;
 
 static void reader_loop(Host* host, HANDLE in) {
@@ -582,6 +599,9 @@ int Host::run(int argc, wchar_t** argv) {
     if (symbols_) symbols_->Release();
     if (control_) control_->Release();
     if (client_) client_->Release();
+    // A UI Automation call blocked in another process cannot be cancelled, and unloading DLLs under
+    // it could hang. Every request has been answered, so just end.
+    if (!uia_->stop()) TerminateProcess(GetCurrentProcess(), 0);
     return 0;
 }
 
@@ -751,20 +771,25 @@ static bool trace_enabled() {
 void Host::route(Request r) {
     r.seq = ++req_seq_;
     const std::string m = r.method;
-    // UI Automation runs independently of the debug engine, on its own worker thread. Answer it
-    // here on the reader thread in any state: it works while the target runs, and does not need
-    // (and must not wait on) the engine thread. While the target is stopped at a breakpoint its
-    // UI thread is frozen, so a call to the target's own windows returns ui_timeout.
+    // UI Automation runs independently of the debug engine, on its own worker thread, in any
+    // state. The reply comes from there, so this thread stays free for status, break and the rest.
+    // While the target is stopped at a breakpoint its UI thread is frozen, so a call to the
+    // target's own windows ends in ui_timeout.
     if (m.rfind("ui_", 0) == 0) {
         try {
-            if (!uia_) uia_ = std::make_unique<UiaService>();
-            respond(r.id, uia_->call(m, r.params, target_pid_.load()));
-        } catch (const RpcError& e) {
-            respond_error(r.id, e.code, e.message, e.hr);
-        } catch (const std::exception& e) {
-            respond_error(r.id, "ui_error", e.what());
+            uia_->submit(m, r.params, target_pid_.load(), [this, id = r.id](const json* result, const RpcError* e) {
+                if (e) respond_error(id, e->code, e->message, e->hr, {}, e->data);
+                else respond(id, *result);
+            });
+        } catch (const std::exception& e) {  // a parameter of the wrong type
+            respond_error(r.id, "bad_params", e.what());
         }
         return;
+    }
+    if (m == "shutdown") {  // check before the target is interrupted for it
+        json action = r.params.value("action", json("auto"));
+        if (!action.is_string() || !valid_end_action(action.get<std::string>()))
+            return respond_error(r.id, "bad_params", "action must be auto, detach or terminate");
     }
     if (ts_running(tstate_.load())) {
         if (m == "break") {
@@ -863,8 +888,10 @@ void Host::respond(const json& id, const json& result) {
 }
 
 void Host::respond_error(const json& id, const std::string& code, const std::string& message, HRESULT hr,
-                         const std::string& engine_output) {
-    json e = {{"code", code}, {"message", message}};
+                         const std::string& engine_output, const json& data) {
+    json e = data.is_object() ? data : json::object();
+    e["code"] = code;
+    e["message"] = message;
     if (hr != S_OK) e["hr"] = hr_text(hr);
     if (!engine_output.empty()) e["engine_output"] = engine_output;
     write_message({{"id", id}, {"error", e}, {"state", tstate_name(tstate_.load())}});
@@ -1464,7 +1491,7 @@ void Host::dispatch(Request& r) {
     refresh_state();
 
     if (!ok) {
-        respond_error(r.id, err.code, err.message, err.hr, errors);
+        respond_error(r.id, err.code, err.message, err.hr, errors, err.data);
         return;
     }
     if (timed_out) {
@@ -1659,13 +1686,42 @@ void Host::on_target_gone(HRESULT hr) {
     waits_.clear();
 }
 
-void Host::end_session(const std::string& action_in) {
-    if (!has_target()) return;
-    std::string action = action_in;
-    if (action.empty() || action == "auto") action = (attached_ || noninvasive_) ? "detach" : "terminate";
-    ULONG how = action == "detach" ? DEBUG_END_ACTIVE_DETACH : DEBUG_END_ACTIVE_TERMINATE;
-    HRESULT hr = client_->EndSession(how);
-    if (FAILED(hr)) log_line("EndSession(%s) failed: %s", action.c_str(), hr_text(hr).c_str());
+// End the debugging session and report three separate things: what was asked and done, what the
+// engine said, and what the target process itself shows afterwards. If the engine refuses, the
+// session is kept and the error thrown, unless this host is `closing` anyway.
+json Host::end_session(const std::string& requested, bool closing) {
+    json out = {{"requested_action", requested}};
+    if (!has_target()) {
+        out["effective_action"] = "none";
+        out["debugger"] = {{"outcome", "no_target"}};
+        out["target"] = {{"outcome", target_exited_ ? "exited" : "none"}};
+        std::lock_guard<std::mutex> g(state_mu_);
+        if (target_exited_ && exit_code_) out["target"]["exit_code"] = *exit_code_;
+        return out;
+    }
+    std::string action = requested;
+    if (action == "auto") action = (attached_ || noninvasive_) ? "detach" : "terminate";
+    out["effective_action"] = action;
+
+    ULONG pid = target_pid_.load();
+    if (!pid) sys_->GetCurrentProcessSystemId(&pid);
+    // Opened first: once the process is gone its pid could belong to another one.
+    HANDLE process = pid ? OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr;
+    DWORD open_error = process ? 0 : pid ? GetLastError() : ERROR_INVALID_PARAMETER;
+
+    HRESULT hr = client_->EndSession(action == "detach" ? DEBUG_END_ACTIVE_DETACH : DEBUG_END_ACTIVE_TERMINATE);
+    out["debugger"] = {{"outcome", SUCCEEDED(hr) ? "ended" : "failed"}};
+    if (FAILED(hr)) {
+        log_line("EndSession(%s) failed: %s", action.c_str(), hr_text(hr).c_str());
+        out["debugger"]["hr"] = hr_text(hr);
+    }
+    out["target"] =
+        observe_process(pid, process, open_error, SUCCEEDED(hr) && action == "terminate" ? kTargetExitWaitMs : 0);
+    if (process) CloseHandle(process);
+    if (FAILED(hr) && !closing) {
+        refresh_state();
+        throw RpcError{"engine_error", "could not " + action + " the target; the session is still open", hr, out};
+    }
     starting_ = false;
     launched_ = attached_ = noninvasive_ = false;
     last_stop_exit_ = false;
@@ -1678,6 +1734,7 @@ void Host::end_session(const std::string& action_in) {
     waits_.clear();
     last_stop_ = {{"state", "no_target"}, {"stop", {{"reason", "session_ended"}, {"action", action}}}};
     target_cache_ = nullptr;
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -1999,25 +2056,27 @@ HandlerResult Host::h_exec(const json& p) {
 }
 
 HandlerResult Host::h_detach(const json&) {
-    end_session("detach");
     HandlerResult h;
-    h.result = {{"state", "no_target"}, {"action", "detach"}};
+    h.result = end_session("detach", false);
+    h.result["state"] = "no_target";
+    h.result["action"] = "detach";
     return h;
 }
 
 HandlerResult Host::h_terminate(const json&) {
-    end_session("terminate");
     HandlerResult h;
-    h.result = {{"state", "no_target"}, {"action", "terminate"}};
+    h.result = end_session("terminate", false);
+    h.result["state"] = "no_target";
+    h.result["action"] = "terminate";
     return h;
 }
 
 HandlerResult Host::h_shutdown(const json& p) {
-    std::string action = p.value("action", std::string("auto"));
-    end_session(action);
-    quit_ = true;
+    uia_->stop();  // answers UI calls that are still outstanding; nothing may follow this reply
     HandlerResult h;
-    h.result = {{"shutdown", true}};
+    h.result = end_session(p.value("action", std::string("auto")), true);
+    h.result["shutdown"] = true;
+    quit_ = true;
     return h;
 }
 

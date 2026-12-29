@@ -17,6 +17,10 @@ _k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
 _k32.CloseHandle.argtypes = (wintypes.HANDLE,)
 _k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
 _k32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+_k32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+_k32.WaitForSingleObject.restype = wintypes.DWORD
+_k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+SYNCHRONIZE = 0x00100000
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TH32CS_SNAPPROCESS = 0x2
 INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
@@ -65,6 +69,34 @@ def process_arch(pid: int) -> str | None:
         return None
     finally:
         _k32.CloseHandle(h)
+
+
+class ProcessWatch:
+    """Observes one process through a handle, so a later process reusing its pid cannot be confused with it."""
+
+    def __init__(self, pid: int):
+        self.pid = pid
+        self._handle = _k32.OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+
+    def outcome(self, wait_ms: int = 0) -> dict:
+        """{"pid", "outcome": "exited" | "running" | "unverified"} plus exit_code once it has exited."""
+        out: dict = {"pid": self.pid, "outcome": "unverified"}
+        if not self._handle:
+            return out
+        w = _k32.WaitForSingleObject(self._handle, wait_ms)
+        if w == 0:
+            out["outcome"] = "exited"
+            code = wintypes.DWORD()
+            if _k32.GetExitCodeProcess(self._handle, ctypes.byref(code)):
+                out["exit_code"] = code.value
+        elif w == 0x102:  # WAIT_TIMEOUT
+            out["outcome"] = "running"
+        return out
+
+    def close(self) -> None:
+        if self._handle:
+            _k32.CloseHandle(self._handle)
+            self._handle = None
 
 
 class _PROCESSENTRY32W(ctypes.Structure):

@@ -29,6 +29,7 @@ def pytest_collection_modifyitems(config, items):
 def pytest_configure(config):
     config.addinivalue_line("markers", "integration: needs dbghost.exe and testapp.exe built")
     config.addinivalue_line("markers", "x86: needs the 32-bit dbghost.exe and testapp.exe built")
+    config.addinivalue_line("markers", "desktop: opens windows; needs an interactive desktop")
     config.addinivalue_line("markers", "excel: opens a private Excel window and drives its GUI")
 
 
@@ -89,3 +90,37 @@ def waiting_app32():
     p = _waiting(TESTAPP32)
     yield p
     _stop(p)
+
+
+class Gui:
+    """A running `testapp gui` under the debugger, with its window."""
+
+    def __init__(self, core, command_line: str):
+        self.core = core
+        core.launch(command_line, stop_at="none")
+        deadline = time.time() + 20
+        while not (found := [w for w in self.windows() if w["class"] == "AgenticTestWindow"]):
+            assert time.time() < deadline, "gui window never appeared"
+            time.sleep(0.1)
+        self.hwnd = found[0]["hwnd"]
+        self.pid = found[0]["pid"]
+
+    def windows(self):
+        return self.core.call(None, "ui_windows")["windows"]
+
+    def title(self):
+        return next((w["title"] for w in self.windows() if w["hwnd"] == self.hwnd), None)
+
+    def call(self, method, **params):
+        return self.core.call(None, method, {"hwnd": self.hwnd, **params})
+
+    def element(self, automation_id):
+        return self.call("ui_walk_find", automation_id=automation_id)["matched"]
+
+
+@pytest.fixture(params=["x64", pytest.param("x86", marks=pytest.mark.x86)])
+def gui(request, core):
+    exe = TESTAPP if request.param == "x64" else TESTAPP32
+    g = Gui(core, subprocess.list2cmdline([str(exe), "gui"]))
+    assert core.sessions["s1"].host.arch == request.param
+    return g

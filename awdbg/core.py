@@ -8,12 +8,14 @@ import os
 import re
 import threading
 import time
+from collections import deque
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 
-from .host import HostClient, HostError, find_host_exe
-from .winutil import exe_arch, native_arch, pids_by_name, process_arch, resolve_program, split_program
+from .host import HostClient, HostError, check_end_action, find_host_exe
+from .winutil import ProcessWatch, exe_arch, native_arch, pids_by_name, process_arch, resolve_program, split_program
 
 DEFAULT_MAX_CHARS = int(os.environ.get("AGENTIC_WINDBG_MAX_CHARS", "12000"))
 _TEXT_FIELDS = ("output", "debuggee_output", "errors", "engine_messages")
@@ -27,6 +29,10 @@ def data_root() -> Path:
         root = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "agentic_windbg"
     root.mkdir(parents=True, exist_ok=True)
     return root
+
+
+def _iso(t: float) -> str:
+    return datetime.fromtimestamp(t).isoformat(timespec="seconds")
 
 
 def shape_text(text: str, max_chars: int, save_path: Path | None, grep: str | None = None) -> tuple[str, dict]:
@@ -73,12 +79,17 @@ def shape_text(text: str, max_chars: int, save_path: Path | None, grep: str | No
 
 
 class Session:
-    def __init__(self, sid: str, host: HostClient, log_dir: Path, label: str):
+    def __init__(self, sid: str, host: HostClient, log_dir: Path, label: str, now: float | None = None):
         self.id = sid
         self.host = host
         self.log_dir = log_dir
         self.label = label
-        self.created = time.time()
+        self.created = self.last_activity = time.time() if now is None else now
+        self.busy = 0  # requests in progress; guarded by Core's lock, like last_activity
+        self.expire_after_s: float | None = None
+        self.expire_action = "auto"
+        self.default_action = "terminate"  # what "auto" does: "detach" for an attached target
+        self.watch: ProcessWatch | None = None
         self._seq = itertools.count(1)
         self._log_lock = threading.Lock()
 
@@ -119,7 +130,14 @@ class Session:
 class Core:
     """Owns debugging sessions. Each session is a separate dbghost.exe process."""
 
-    def __init__(self, host_exe: str | None = None, dbgeng_dir: str | None = None, allow_shell: bool = False):
+    def __init__(self, host_exe: str | None = None, dbgeng_dir: str | None = None, allow_shell: bool = False,
+                 clock: Callable[[], float] = time.time, sweep_interval_s: float = 5.0):
+        """sweep_interval_s: how often to look for expired sessions (0: only when sweep() is called)."""
+        self.clock = clock
+        self.sweep_interval_s = sweep_interval_s
+        self._sweeper: threading.Thread | None = None
+        self._stop = threading.Event()
+        self.recently_closed: deque[dict] = deque(maxlen=20)  # sessions that no client closed
         self.host_exe = host_exe
         self.dbgeng_dir = dbgeng_dir
         self.allow_shell = allow_shell
@@ -154,20 +172,36 @@ class Core:
         log_dir = self.root / f"{stamp}-{os.getpid()}-{sid}"
         log_dir.mkdir(parents=True, exist_ok=True)
         host = HostClient(exe, self.dbgeng_dir, self.allow_shell, stderr_path=log_dir / "dbghost.log")
-        return Session(sid, host, log_dir, label), warnings
+        return Session(sid, host, log_dir, label, self.clock()), warnings
 
     def _start(self, method: str, label: str, params: dict, target_arch: str | None,
                extra: dict | None = None) -> dict:
+        expire_after_s = params.pop("expire_after_s", None)
+        expire_action = params.pop("expire_action", None) or "auto"
+        check_end_action(expire_action, "expire_action")
+        if expire_after_s is not None and not expire_after_s > 0:
+            raise HostError("bad_params", "expire_after_s must be greater than 0")
         s, warnings = self._new_session(label, target_arch)
+        s.expire_after_s, s.expire_action = expire_after_s, expire_action
+        s.default_action = "detach" if method == "attach" else "terminate"
         try:
             result = s.call(method, params)
+            pid = (result.get("target") or {}).get("pid") or params.get("pid")
+            if not pid:  # still starting, so the reply does not name the process yet
+                pid = (s.host.call("status", timeout=10)[0].get("target") or {}).get("pid")
         except Exception:
             s.host.close("auto")
             raise
+        if pid:
+            s.watch = ProcessWatch(pid)
         with self._lock:
+            s.last_activity = self.clock()
             self.sessions[s.id] = s
         out = {"session": s.id, **(extra or {}), **result,
                "debugger_arch": s.host.arch, "log_dir": str(s.log_dir)}
+        if expire_after_s is not None:
+            out["expiry"] = self._expiry(s)
+            self._start_sweeper()
         if warnings:
             out["warnings"] = warnings + out.get("warnings", [])
         return out
@@ -204,74 +238,165 @@ class Core:
             host.close()
 
     def end(self, session: str | None = None, action: str = "auto") -> dict:
-        s = self.resolve(session)
-        result: dict = {"session": s.id, "action": action}
-        try:
-            r, _ = s.host.call("shutdown", {"action": action}, timeout=30)
-            result.update(r)
-        except HostError as e:
-            result["warning"] = e.message
-        s.log({"method": "end", "action": action})
-        s.host.close(action)
+        """End a session and report what happened to the debugger and, separately, to the target.
+
+        ended: the session is closed (always true on return). verified: the target was seen to have
+        exited (terminate) or to be still running (detach); if false, see debugger / target / host.
+        """
+        check_end_action(action)
         with self._lock:
-            self.sessions.pop(s.id, None)
+            s = self.sessions.pop(self._find(session).id)
+        return self._close(s, action)
+
+    def _close(self, s: Session, action: str) -> dict:
+        """Close a session already taken out of self.sessions (so only one caller gets here)."""
+        report = s.host.close(action, timeout=30)
+        result: dict[str, Any] = {"session": s.id, "action": action, **report}
+        outcome = report["debugger"]["outcome"]
+        effective = report.get("effective_action") or (s.default_action if action == "auto" else action)
+        result["effective_action"] = effective
+        # Without a clean report, look at the process now that dbghost, and its hold on it, is gone.
+        if s.watch and (outcome not in ("ended", "no_target") or "target" not in report):
+            result["target"] = s.watch.outcome(5000 if effective == "terminate" else 0)
+        target = result.setdefault("target", {"outcome": "unverified"})
+        if s.watch:
+            s.watch.close()
+        expected = {"terminate": ("exited",), "detach": ("running",)}.get(effective, ("exited", "none"))
+        result["verified"] = target["outcome"] in expected
+        if outcome not in ("ended", "no_target"):
+            error = report["debugger"].get("error", {}).get("message") or report["debugger"].get("hr", "")
+            result["warning"] = (f"the debugger did not confirm the {effective} ({outcome}: {error}); "
+                                 f"target afterwards: {target['outcome']}")
         result["ended"] = True
+        s.log({"method": "end", "action": action, "result": result})
         return result
 
     def shutdown(self) -> None:
+        self._stop.set()
         for sid in list(self.sessions):
             try:
                 self.end(sid)
             except HostError:
                 pass
 
+    # -- abandoned sessions ----------------------------------------------------------
+
+    def _expiry(self, s: Session) -> dict:
+        assert s.expire_after_s is not None
+        left = s.last_activity + s.expire_after_s - self.clock()
+        return {"after_s": s.expire_after_s, "action": s.expire_action, "expires_in_s": round(max(0.0, left), 1)}
+
+    def _start_sweeper(self) -> None:
+        with self._lock:
+            if self._sweeper or not self.sweep_interval_s:
+                return
+            self._sweeper = threading.Thread(target=self._sweep_loop, name="session-sweeper", daemon=True)
+        self._sweeper.start()
+
+    def _sweep_loop(self) -> None:
+        while not self._stop.wait(self.sweep_interval_s):
+            self.sweep()
+
+    def sweep(self, expire: bool = True) -> list[dict]:
+        """Close sessions whose dbghost has died and those whose opted-in expiry has passed.
+
+        A session with a request in progress is left alone. Returns the records of the sessions
+        closed; list_sessions shows them as recently_closed.
+        """
+        taken = []
+        with self._lock:
+            now = self.clock()
+            for s in list(self.sessions.values()):
+                if s.busy:
+                    continue
+                if not s.host.alive:
+                    taken.append((s, self._take_abandoned(s, "host_died")))
+                elif expire and s.expire_after_s is not None and now - s.last_activity >= s.expire_after_s:
+                    taken.append((s, self._take_abandoned(s, "expired")))
+        for s, record in taken:
+            self._finish_abandoned(s, record)
+        return [r for _, r in taken]
+
+    def _take_abandoned(self, s: Session, reason: str) -> dict:  # caller holds the lock
+        del self.sessions[s.id]
+        record = {"session": s.id, "label": s.label, "reason": reason, "log_dir": str(s.log_dir),
+                  "last_activity": _iso(s.last_activity), "closed_at": _iso(self.clock()), "cleanup": "in_progress"}
+        self.recently_closed.append(record)
+        return record
+
+    def _finish_abandoned(self, s: Session, record: dict) -> None:
+        try:
+            record["cleanup"] = self._close(s, s.expire_action if record["reason"] == "expired" else "auto")
+        except Exception as e:  # keep the sweeper alive whatever happens
+            record["cleanup"] = {"error": repr(e)}
+
     # -- queries -------------------------------------------------------------------
 
     def list_sessions(self) -> dict:
+        self.sweep(expire=False)
         out = []
         for s in list(self.sessions.values()):
             info: dict[str, Any] = {"session": s.id, "label": s.label, "debugger_arch": s.host.arch,
                                     "log_dir": str(s.log_dir),
-                                    "age_s": round(time.time() - s.created)}
-            if s.host.alive:
-                try:
-                    st, state = s.host.call("status", timeout=10)
-                    info["state"] = state
-                    if "target" in st:
-                        info["target"] = st["target"]
-                except HostError as e:
-                    info["state"] = f"error: {e.code}"
-            else:
-                info["state"] = "host_dead"
+                                    "age_s": round(self.clock() - s.created),
+                                    "last_activity": _iso(s.last_activity)}
+            if s.expire_after_s is not None:
+                info["expiry"] = self._expiry(s)
+            try:
+                st, state = s.host.call("status", timeout=10)  # not through call(): looking is not activity
+                info["state"] = state
+                if "target" in st:
+                    info["target"] = st["target"]
+            except HostError as e:
+                info["state"] = f"error: {e.code}"
             out.append(info)
-        return {"sessions": out}
+        result: dict[str, Any] = {"sessions": out}
+        if self.recently_closed:
+            result["recently_closed"] = list(self.recently_closed)
+        return result
 
-    def resolve(self, session: str | None) -> Session:
+    def _find(self, session: str | None) -> Session:  # caller holds the lock
+        if session:
+            s = self.sessions.get(session)
+            if s is not None:
+                return s
+            closed = next((r for r in reversed(self.recently_closed) if r["session"] == session), None)
+            known = ", ".join(self.sessions) or "none"
+            if closed:
+                raise HostError("no_session", f"session '{session}' was closed: {closed['reason']} "
+                                              f"(see list_sessions; active: {known})")
+            raise HostError("no_session", f"no session '{session}' (active: {known})")
+        if len(self.sessions) == 1:
+            return next(iter(self.sessions.values()))
+        if not self.sessions:
+            last = self.recently_closed[-1] if self.recently_closed else None
+            note = f" (session {last['session']} was closed: {last['reason']}; see list_sessions)" if last else ""
+            raise HostError("no_session", f"no active session; call launch or attach first{note}")
+        raise HostError("ambiguous_session",
+                        f"several sessions are active ({', '.join(self.sessions)}); pass session=")
+
+    @contextmanager
+    def using(self, session: str | None) -> Iterator[Session]:
+        """The session, protected from expiry while in use and renewed afterwards."""
         with self._lock:
-            if session:
-                s = self.sessions.get(session)
-                if s is None:
-                    known = ", ".join(self.sessions) or "none"
-                    raise HostError("no_session", f"no session '{session}' (active: {known})")
-            elif len(self.sessions) == 1:
-                s = next(iter(self.sessions.values()))
-            elif not self.sessions:
-                raise HostError("no_session", "no active session; call launch or attach first")
-            else:
+            s = self._find(session)
+            dead = None if s.host.alive else self._take_abandoned(s, "host_died")
+            s.busy += 1
+        try:
+            if dead:
+                self._finish_abandoned(s, dead)
                 raise HostError(
-                    "ambiguous_session",
-                    f"several sessions are active ({', '.join(self.sessions)}); pass session=",
+                    "host_died",
+                    f"dbghost for session {s.id} exited unexpectedly ({s.host.dead_reason}); "
+                    f"see {s.log_dir / 'dbghost.log'}",
                 )
-        if not s.host.alive:
+            yield s
+        finally:
             with self._lock:
-                self.sessions.pop(s.id, None)
-            raise HostError(
-                "host_died",
-                f"dbghost for session {s.id} exited unexpectedly ({s.host.dead_reason}); "
-                f"see {s.log_dir / 'dbghost.log'}",
-            )
-        return s
+                s.busy -= 1
+                s.last_activity = self.clock()
 
     def call(self, session: str | None, method: str, params: dict | None = None,
              max_chars: int | None = None, grep: str | None = None) -> dict:
-        return self.resolve(session).call(method, params, max_chars=max_chars, grep=grep)
+        with self.using(session) as s:
+            return s.call(method, params, max_chars=max_chars, grep=grep)

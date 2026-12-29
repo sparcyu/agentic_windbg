@@ -32,6 +32,7 @@ struct RpcError {
     std::string code;
     std::string message;
     HRESULT hr = S_OK;
+    json data;  // optional extra fields for the error reply
 };
 
 [[noreturn]] void throw_rpc(const std::string& code, const std::string& message, HRESULT hr = S_OK);

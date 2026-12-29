@@ -33,14 +33,17 @@ Workflow
 3. Resume with go, step or run_to. They wait up to timeout_ms for the next stop and return a
    stop report whose stop.reason says why (breakpoint, exception, step_complete, exit_process,
    interrupt, ...). If the target is still running the reply has state "running": call wait()
-   to keep waiting or break_in() to interrupt. Only status and events work while it runs.
+   to keep waiting or break_in() to interrupt. Only status, events and ui_* work while it runs.
 4. To stop when a DLL loads (before its DllMain runs), use break_on_load(["mydll"]).
    To trace calls without stopping, give bp_set a command that prints and continues, e.g.
    command='.printf "open %mu\\n", poi(@esp+8); gc' (x86 stack arguments) or poi(@rdx) style on
    x64. For long traces run exec('.logopen C:\\path\\trace.log') first: everything printed goes there.
 5. exec(command) runs any WinDbg command (k, dv /t, dx, !analyze -v, lm, ~*k ...). Long output
    is cut and the full text saved to a file whose path is returned (grep= filters lines).
-6. end_session() when done: launched processes are terminated, attached ones detached.
+6. end_session() when done: launched processes are terminated, attached ones detached. Check
+   "verified": it is true only if the process was seen to exit (or, after detach, to be alive).
+7. ui_* read and drive the target's windows while it RUNS. ui_timeout: the call started and may
+   still take effect, so look before repeating it. ui_busy: it was not started; repeat it freely.
 
 Expressions are MASM: numbers are hex by default (0n10 is decimal 10), symbols are
 module!name, source lines are `file.cpp:42` (with backticks), registers are @rip / @rsp.
@@ -52,10 +55,17 @@ _backend: Any = None
 
 RO = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 RUN = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+# Pressing a button or replacing text can delete or overwrite something in the application.
+UI_ACT = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 
 SessionArg = Annotated[str | None, Field(description="Session id from launch/attach; optional if only one session is open")]
 TimeoutArg = Annotated[int, Field(description="Max milliseconds to wait for the target to stop before returning state 'running'")]
 ThreadArg = Annotated[int | None, Field(description="Engine thread id (the 'id' from threads(), like ~N in WinDbg); default: current thread")]
+ExpireAfterArg = Annotated[float | None, Field(description="For unattended runs: end the session after this many seconds without a request (each request renews it). Default: never")]
+ExpireActionArg = Annotated[Literal["auto", "detach", "terminate"], Field(description="How to end an expired session")]
+UiTimeoutArg = Annotated[int | None, Field(description="Give up after this many ms (default 8000, at least 500)")]
+HwndArg = Annotated[str | None, Field(description="Window to search under (hex like 0x11e3, or decimal), from ui_windows")]
+UiPidArg = Annotated[int | None, Field(description="Instead of hwnd, search the process's main window; default: the debug target")]
 TidArg = Annotated[int | None, Field(description="OS thread id instead of thread")]
 
 
@@ -97,11 +107,14 @@ async def launch(
     console: Annotated[Literal["new", "hidden"], Field(description="Console for console apps: a new window, or hidden")] = "new",
     child_processes: Annotated[bool, Field(description="Also debug child processes")] = False,
     timeout_ms: TimeoutArg = 30000,
+    expire_after_s: ExpireAfterArg = None,
+    expire_action: ExpireActionArg = "auto",
 ) -> dict:
     """Start a process under the debugger (32- or 64-bit; the matching debugger is chosen automatically). Returns the new session id and the first stop report."""
     return await _run(backend().launch, command_line, stop_at=stop_at, cwd=cwd, env=env,
                       symbol_path=symbol_path, source_path=source_path, console=console,
-                      child_processes=child_processes, timeout_ms=timeout_ms)
+                      child_processes=child_processes, timeout_ms=timeout_ms,
+                      expire_after_s=expire_after_s, expire_action=expire_action)
 
 
 @mcp.tool(annotations=RUN)
@@ -112,10 +125,13 @@ async def attach(
     symbol_path: Annotated[str | None, Field(description="Symbol path")] = None,
     kill_on_exit: Annotated[bool, Field(description="Kill the process if the debugger host dies (default false: it is detached)")] = False,
     timeout_ms: TimeoutArg = 30000,
+    expire_after_s: ExpireAfterArg = None,
+    expire_action: ExpireActionArg = "auto",
 ) -> dict:
     """Attach to a running process. It stops in a debugger break-in thread; inspect, then go()."""
     return await _run(backend().attach, pid=pid, name=name, noninvasive=noninvasive,
-                      symbol_path=symbol_path, kill_on_exit=kill_on_exit, timeout_ms=timeout_ms)
+                      symbol_path=symbol_path, kill_on_exit=kill_on_exit, timeout_ms=timeout_ms,
+                      expire_after_s=expire_after_s, expire_action=expire_action)
 
 
 @mcp.tool(annotations=RO)
@@ -128,7 +144,7 @@ async def list_processes(
 
 @mcp.tool(annotations=RO)
 async def list_sessions() -> dict:
-    """List open debugging sessions with their state and log folder."""
+    """List open debugging sessions with their state, expiry and log folder, and sessions closed because they expired or their debugger died."""
     return await _run(backend().list_sessions)
 
 
@@ -137,7 +153,7 @@ async def end_session(
     session: SessionArg = None,
     action: Annotated[Literal["auto", "detach", "terminate"], Field(description="auto: terminate launched processes, detach from attached ones")] = "auto",
 ) -> dict:
-    """End a session: terminate or detach from the target and stop its debugger host."""
+    """End a session: terminate or detach from the target and stop its debugger host. "verified" says whether the target was seen to exit (or to stay alive after a detach)."""
     return await _run(backend().end, session, action)
 
 
@@ -372,58 +388,104 @@ async def ui_windows(
     pid: Annotated[int | None, Field(description="Process id to list windows for; default: the debug target")] = None,
     all: Annotated[bool, Field(description="List windows of every process, not just one")] = False,
     include_hidden: Annotated[bool, Field(description="Include non-visible top-level windows")] = False,
+    timeout_ms: UiTimeoutArg = None,
     session: SessionArg = None,
 ) -> dict:
     """List top-level windows (hwnd, pid, title, class, visible, rect). Default scope is the debug target's process."""
-    return await _call(session, "ui_windows", {"pid": pid, "all": all or None, "include_hidden": include_hidden or None})
+    return await _call(session, "ui_windows", {"pid": pid, "all": all or None,
+                                               "include_hidden": include_hidden or None, "timeout_ms": timeout_ms})
 
 
 @mcp.tool(annotations=RO)
 async def ui_tree(
-    hwnd: Annotated[str | None, Field(description="Window handle (hex like 0x11e3, or decimal) from ui_windows")] = None,
-    pid: Annotated[int | None, Field(description="Instead of hwnd, the process whose main window to dump; default: the debug target")] = None,
+    hwnd: HwndArg = None,
+    pid: UiPidArg = None,
     max_depth: Annotated[int, Field(description="How deep to walk the control tree")] = 8,
-    max_nodes: Annotated[int, Field(description="Cap on the number of elements returned")] = 2000,
+    max_nodes: Annotated[int, Field(description="Cap on the number of elements returned, the window included")] = 2000,
     raw: Annotated[bool, Field(description="Use the raw UIA view (every element) instead of the control view")] = False,
+    timeout_ms: Annotated[int | None, Field(description="Give up after this many ms (default 8000, at least 500). A large window needs more: an Excel workbook takes 7-9 s")] = None,
     session: SessionArg = None,
 ) -> dict:
     """Dump a window's UI Automation control tree: control_type, name, automation_id, value, and the actions each control supports."""
     return await _call(session, "ui_tree", {"hwnd": hwnd, "pid": pid, "max_depth": max_depth,
-                                            "max_nodes": max_nodes, "raw": raw or None})
+                                            "max_nodes": max_nodes, "raw": raw or None, "timeout_ms": timeout_ms})
 
 
-@mcp.tool(annotations=RUN)
+@mcp.tool(annotations=UI_ACT)
 async def ui_invoke(
     name: Annotated[str | None, Field(description="Control name, e.g. a button's caption 'OK'")] = None,
     control_type: Annotated[str | None, Field(description="Control type to match, e.g. button, menuitem, tabitem, checkbox")] = None,
-    automation_id: Annotated[str | None, Field(description="AutomationId to match")] = None,
-    hwnd: Annotated[str | None, Field(description="Window to search under (from ui_windows)")] = None,
-    pid: Annotated[int | None, Field(description="Instead of hwnd, search the process's main window; default: the debug target")] = None,
-    action: Annotated[Literal["auto", "invoke", "select", "toggle", "focus"], Field(description="Which action; auto tries invoke, then select, then toggle")] = "auto",
+    automation_id: Annotated[str | None, Field(description="AutomationId to match; not always unique, so give control_type too")] = None,
+    hwnd: HwndArg = None,
+    pid: UiPidArg = None,
+    action: Annotated[Literal["auto", "invoke", "select", "toggle", "expand", "collapse", "focus"], Field(description="Which action; auto performs the first of invoke, select, toggle, expand that the control accepts")] = "auto",
     index: Annotated[int, Field(description="If several controls match, pick the Nth (0-based)")] = 0,
+    timeout_ms: UiTimeoutArg = None,
     session: SessionArg = None,
 ) -> dict:
-    """Activate a control: click a button, select a tab/list item, toggle a checkbox, or focus it. Identify it by name / control_type / automation_id."""
+    """Activate a control: click a button, select a tab/list item, toggle a checkbox, expand or collapse a list, or focus it. The control must match all of name / control_type / automation_id given."""
     return await _call(session, "ui_invoke", {"name": name, "control_type": control_type,
                                               "automation_id": automation_id, "hwnd": hwnd, "pid": pid,
-                                              "action": action, "index": index or None})
+                                              "action": action, "index": index or None, "timeout_ms": timeout_ms})
 
 
-@mcp.tool(annotations=RUN)
+@mcp.tool(annotations=UI_ACT)
 async def ui_set_value(
     text: Annotated[str, Field(description="Text to place in the control")],
     name: Annotated[str | None, Field(description="Control name to match")] = None,
     control_type: Annotated[str | None, Field(description="Control type to match, e.g. edit, combobox")] = None,
     automation_id: Annotated[str | None, Field(description="AutomationId to match")] = None,
-    hwnd: Annotated[str | None, Field(description="Window to search under (from ui_windows)")] = None,
-    pid: Annotated[int | None, Field(description="Instead of hwnd, search the process's main window; default: the debug target")] = None,
+    hwnd: HwndArg = None,
+    pid: UiPidArg = None,
     index: Annotated[int, Field(description="If several controls match, pick the Nth (0-based)")] = 0,
+    timeout_ms: UiTimeoutArg = None,
     session: SessionArg = None,
 ) -> dict:
-    """Set an edit/combo box's text via the UI Automation ValuePattern (focuses it first). Identify it by name / control_type / automation_id."""
+    """Replace an edit/combo box's text via the UI Automation ValuePattern (focuses it first). Works for Office fields too. The control must match all of name / control_type / automation_id given."""
     return await _call(session, "ui_set_value", {"text": text, "name": name, "control_type": control_type,
                                                  "automation_id": automation_id, "hwnd": hwnd, "pid": pid,
-                                                 "index": index or None})
+                                                 "index": index or None, "timeout_ms": timeout_ms})
+
+
+@mcp.tool(annotations=UI_ACT)
+async def ui_walk_find(
+    name: Annotated[str | None, Field(description="Exact element name")] = None,
+    automation_id: Annotated[str | None, Field(description="Exact AutomationId")] = None,
+    hwnd: HwndArg = None,
+    pid: UiPidArg = None,
+    occurrence: Annotated[int, Field(description="If several elements match, use the Nth (0-based); 'hits' tells how many there are")] = 0,
+    max_depth: Annotated[int, Field(description="How deep to search; 'depth_limited' says if something lay deeper")] = 14,
+    max_nodes: Annotated[int, Field(description="Most elements to visit; 'truncated' says if the search stopped there")] = 6000,
+    action: Annotated[Literal["none", "auto", "invoke", "select", "toggle", "expand", "collapse", "set_value"], Field(description="What to do with the element; none only reports it. auto performs the first of invoke, select, toggle, expand that it accepts")] = "none",
+    text: Annotated[str | None, Field(description="The value for action set_value")] = None,
+    timeout_ms: UiTimeoutArg = None,
+    session: SessionArg = None,
+) -> dict:
+    """Find an element by walking the raw view, then optionally act on it. Reaches elements that ui_invoke cannot see, such as Office's recent-file items. An element matches if its name OR its automation_id is equal; give at least one."""
+    return await _call(session, "ui_walk_find", {"name": name, "automation_id": automation_id, "hwnd": hwnd,
+                                                 "pid": pid, "occurrence": occurrence, "max_depth": max_depth,
+                                                 "max_nodes": max_nodes, "action": action, "text": text,
+                                                 "timeout_ms": timeout_ms})
+
+
+@mcp.tool(annotations=UI_ACT)
+async def ui_post_chars(
+    text: Annotated[str, Field(description="Characters to type at the caret")],
+    name: Annotated[str | None, Field(description="Control name to match")] = None,
+    control_type: Annotated[str | None, Field(description="Control type to match, e.g. edit")] = None,
+    automation_id: Annotated[str | None, Field(description="AutomationId to match")] = None,
+    hwnd: HwndArg = None,
+    pid: UiPidArg = None,
+    index: Annotated[int, Field(description="If several controls match, pick the Nth (0-based)")] = 0,
+    enter: Annotated[bool, Field(description="Press Enter afterwards")] = False,
+    timeout_ms: UiTimeoutArg = None,
+    session: SessionArg = None,
+) -> dict:
+    """Type into a native Win32 edit control (one with its own window handle, such as a file dialog's name box) by posting characters. Office's own fields ignore these: use ui_set_value there. Success means the characters were queued; read the control back to confirm."""
+    return await _call(session, "ui_post_chars", {"text": text, "name": name, "control_type": control_type,
+                                                  "automation_id": automation_id, "hwnd": hwnd, "pid": pid,
+                                                  "index": index or None, "enter": enter or None,
+                                                  "timeout_ms": timeout_ms})
 
 
 def main(argv: list[str] | None = None) -> None:

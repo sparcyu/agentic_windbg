@@ -6,7 +6,7 @@ import pytest
 
 from awdbg.host import HostError
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.desktop]
 
 
 def _launch_gui(core, app_cmd):
