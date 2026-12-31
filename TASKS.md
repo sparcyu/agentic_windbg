@@ -294,6 +294,6 @@ was not affected.
 | AW-06 | `core.py`, `daemon.py`, clients | `test_lifecycle.py`, `test_integration.py` | None known. |
 | AW-07 | `cli.py`, `README.md` | `test_clients.py`, `test_integration.py` | None known. |
 
-Found on the way and not fixed: `launch` with environment overrides (`--env`, `env=`) always fails with
-`0x80004001 Not implemented` on both hosts, because of how `h_launch` passes the environment to
-`CreateProcess2Wide`. No test covered it.
+Found on the way and fixed: `launch` with environment overrides (`--env`, `env=`) always failed with
+`0x80004001 Not implemented`, because the engine rejects `CREATE_UNICODE_ENVIRONMENT`.
+`test_lifecycle.py` now covers it on both hosts.

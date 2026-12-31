@@ -1,6 +1,7 @@
 """Ending sessions: what is reported about the debugger and the target, and abandoned sessions."""
 
 import json
+import os
 import subprocess
 import threading
 import time
@@ -348,3 +349,26 @@ def test_sweeper_runs_by_itself(app_cmd):
         assert c.recently_closed[0]["cleanup"]["verified"] is True
     finally:
         c.shutdown()
+
+
+# --- environment overrides -------------------------------------------------------------------
+
+
+@real
+@pytest.mark.parametrize("folder, arch", [
+    ("System32", "x64"), pytest.param("SysWOW64", "x86", marks=pytest.mark.x86)], ids=["x64", "x86"])
+def test_launch_with_environment(core, monkeypatch, folder, arch):
+    monkeypatch.setenv("AW_KEPT", "kept")  # inherited by dbghost and then by the target
+    monkeypatch.setenv("AW_CHANGED", "old")
+    monkeypatch.setenv("AW_REMOVED", "old")
+    cmd = f"{os.environ['SystemRoot']}\\{folder}\\cmd.exe"
+    check = 'if "%AW_NEW%/%AW_CHANGED%/%AW_KEPT%"=="Привет = 1/new/kept" if not defined AW_REMOVED exit 7'
+    r = core.launch(f'"{cmd}" /d /c {check}', console="hidden",
+                    env={"AW_NEW": "Привет = 1", "aw_changed": "new", "AW_REMOVED": None})
+    assert r["debugger_arch"] == arch
+    r = core.call(None, "go", {"timeout_ms": 20000})
+    assert r["stop"]["reason"] == "exit_process" and r["stop"]["exit_code"] == 7
+    core.end()
+    # The overrides belong to that launch only.
+    r = core.launch(f'"{cmd}" /d /c if not defined AW_NEW if "%AW_CHANGED%"=="old" exit 8', console="hidden")
+    assert core.call(None, "go", {"timeout_ms": 20000})["stop"]["exit_code"] == 8

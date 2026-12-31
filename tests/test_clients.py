@@ -134,6 +134,7 @@ def test_launch_command_line(recorder, tmp_path):
     assert line(str(exe), "a b", "c")["command_line"] == f'"{exe}" "a b" c'
     assert line(f'"{exe}" -x')["command_line"] == f'"{exe}" -x'  # one argument holding a command line
     assert line("app.exe -x")["command_line"] == "app.exe -x"
+    assert line("--env", "A=b=c", "--env", "E=", "app.exe")["env"] == {"A": "b=c", "E": ""}
     r = line("--expire-after", "60", "--expire-action", "detach", "app.exe")
     assert (r["expire_after_s"], r["expire_action"]) == (60, "detach")
 

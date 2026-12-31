@@ -1773,8 +1773,9 @@ HandlerResult Host::h_launch(const json& p) {
     std::wstring cwd = to_wide(p.value("cwd", std::string()));
     std::vector<wchar_t> env;
     if (p.contains("env") && p["env"].is_object() && !p["env"].empty()) {
+        // No CREATE_UNICODE_ENVIRONMENT here: with it the engine answers E_NOTIMPL. The wide call
+        // takes a Unicode block without being told.
         env = build_environment(p["env"]);
-        o.CreateFlags |= CREATE_UNICODE_ENVIRONMENT;
     }
     HRESULT hr = client_->CreateProcess2Wide(0, cmdbuf.data(), &o, sizeof o, cwd.empty() ? nullptr : cwd.c_str(),
                                              env.empty() ? nullptr : env.data());
