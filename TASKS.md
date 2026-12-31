@@ -90,7 +90,7 @@ or a native client if deployment requires a Python-free installation.
   termination policy and attached targets detach. Confirm an attached test process remains alive and
   responsive. Reject invalid action names before calling the engine.
 
-- [ ] **AW-05 — Make clean Excel shutdown an explicit test result.** Depends on AW-04.
+- [x] **AW-05 — Make clean Excel shutdown an explicit test result.** Depends on AW-04.
 
   [ExcelUi::close](ExcelOpenTest/excel_open_test.cpp#L211) can return false after the last window
   disappears. [The caller](ExcelOpenTest/excel_open_test.cpp#L331) still prints `PASSED` and exits zero.
@@ -290,7 +290,7 @@ was not affected.
 | AW-02 | same | same | None known. |
 | AW-03 | `uia.cpp`, `uia.h`, `host.cpp` | `test_ui_actions.py` | A UIA call cannot be cancelled: after `ui_timeout` the action may still happen, and the message says so. `ui_busy` now guarantees that the call was not started. |
 | AW-04 | `host.cpp`, `host.py`, `core.py`, `winutil.py` | `test_lifecycle.py` | A failing `EndSession` is covered by a test double only; no real failure was provoked. With `child_processes`, only the current process is observed. |
-| AW-05 | `excel_open_test.cpp`, `fake_excel_host.py` | `test_excel_open.py` | Open. All outcomes are covered with the fake host. With the real Excel, strict mode passed 3 of 6 single runs: twice Excel closed its windows but stayed running, which also happened once in 4 runs without a debugger, and once `dbghost.exe` ended early with no crash record. That did not recur in later runs, some of them two at a time; its cause is unknown, and the test now reports the exit code. With two Excels at once, the press on the file dialog's Open button was sometimes lost. |
+| AW-05 | `excel_open_test.cpp`, `fake_excel_host.py` | `test_excel_open.py` | All outcomes are covered with the fake host. With the real Excel, one at a time, strict mode passed 45 of 46 runs on 2026-12-31; the other timed out typing into the file dialog while memory was short. On 2026-12-29 it had passed only 3 of 6: twice Excel closed its windows but stayed running, which also happened once in 4 runs without a debugger, and once `dbghost.exe` ended early with no crash record. Neither recurred in the 46 runs. Both causes are unknown; the test now reports the host's exit code. With two Excels at once, the press on the file dialog's Open button was sometimes lost. |
 | AW-06 | `core.py`, `daemon.py`, clients | `test_lifecycle.py`, `test_integration.py` | None known. |
 | AW-07 | `cli.py`, `README.md` | `test_clients.py`, `test_integration.py` | None known. |
 
